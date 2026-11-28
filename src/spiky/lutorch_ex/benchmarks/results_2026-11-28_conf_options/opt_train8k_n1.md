@@ -1,0 +1,49 @@
+geometry train8k {'h_in': 8, 'h_out': 8, 'tph': 64, 'nap': 8, 'd_in': 48, 'd_out': 48, 'anchor_mode': 'single'} B=8192, n=1, float32; train total = forward + backward, ms (median of 40); first row = the default score
+
+| margin_fn | margin_norm | score_gate | gate_bits | eval fwd ms | train fwd ms | train bwd ms | train total ms | GPU ms | vs default |
+|---|---|---|---|---|---|---|---|---|---|
+| abs | none | sigmoid | all | 0.154 | 0.176 | 0.548 | 0.735 | 0.677 | 1.00x |
+| abs | none | sigmoid | positive | 0.155 | 0.161 | 0.553 | 0.714 | 0.686 | 0.97x |
+| abs | none | none | - | 0.149 | 0.162 | 0.483 | 0.644 | 0.612 | 0.88x |
+| abs | popcount | sigmoid | all | 0.154 | 0.158 | 0.547 | 0.705 | 0.681 | 0.96x |
+| abs | popcount | sigmoid | positive | 0.155 | 0.159 | 0.557 | 0.715 | 0.691 | 0.97x |
+| abs | popcount | none | - | 0.149 | 0.153 | 0.485 | 0.639 | 0.615 | 0.87x |
+| abs | nap | sigmoid | all | 0.156 | 0.161 | 0.547 | 0.708 | 0.682 | 0.96x |
+| abs | nap | sigmoid | positive | 0.155 | 0.159 | 0.555 | 0.714 | 0.688 | 0.97x |
+| abs | nap | none | - | 0.149 | 0.153 | 0.485 | 0.638 | 0.614 | 0.87x |
+| relu | none | sigmoid | all | 0.155 | 0.158 | 0.548 | 0.705 | 0.683 | 0.96x |
+| relu | none | sigmoid | positive | 0.155 | 0.157 | 0.554 | 0.711 | 0.687 | 0.97x |
+| relu | none | none | - | 0.149 | 0.153 | 0.468 | 0.621 | 0.596 | 0.84x |
+| relu | popcount | sigmoid | all | 0.156 | 0.158 | 0.555 | 0.714 | 0.691 | 0.97x |
+| relu | popcount | sigmoid | positive | 0.154 | 0.157 | 0.559 | 0.716 | 0.692 | 0.97x |
+| relu | popcount | none | - | 0.150 | 0.152 | 0.484 | 0.636 | 0.614 | 0.87x |
+| relu | nap | sigmoid | all | 0.155 | 0.160 | 0.552 | 0.711 | 0.687 | 0.97x |
+| relu | nap | sigmoid | positive | 0.154 | 0.158 | 0.556 | 0.713 | 0.690 | 0.97x |
+| relu | nap | none | - | 0.149 | 0.153 | 0.471 | 0.624 | 0.599 | 0.85x |
+| relu2 | none | sigmoid | all | 0.156 | 0.160 | 0.550 | 0.710 | 0.684 | 0.97x |
+| relu2 | none | sigmoid | positive | 0.155 | 0.158 | 0.557 | 0.716 | 0.689 | 0.97x |
+| relu2 | none | none | - | 0.149 | 0.153 | 0.470 | 0.623 | 0.598 | 0.85x |
+| relu2 | popcount | sigmoid | all | 0.157 | 0.161 | 0.557 | 0.717 | 0.693 | 0.98x |
+| relu2 | popcount | sigmoid | positive | 0.156 | 0.159 | 0.562 | 0.721 | 0.695 | 0.98x |
+| relu2 | popcount | none | - | 0.150 | 0.154 | 0.487 | 0.641 | 0.616 | 0.87x |
+| relu2 | nap | sigmoid | all | 0.155 | 0.160 | 0.554 | 0.714 | 0.688 | 0.97x |
+| relu2 | nap | sigmoid | positive | 0.155 | 0.158 | 0.558 | 0.717 | 0.691 | 0.97x |
+| relu2 | nap | none | - | 0.150 | 0.154 | 0.471 | 0.625 | 0.600 | 0.85x |
+| silu | none | sigmoid | all | 0.163 | 0.175 | 0.591 | 0.764 | 0.732 | 1.04x |
+| silu | none | sigmoid | positive | 0.159 | 0.170 | 0.606 | 0.776 | 0.742 | 1.05x |
+| silu | none | none | - | 0.155 | 0.158 | 0.494 | 0.651 | 0.628 | 0.89x |
+| silu | popcount | sigmoid | all | 0.158 | 0.164 | 0.597 | 0.763 | 0.732 | 1.04x |
+| silu | popcount | sigmoid | positive | 0.159 | 0.171 | 0.609 | 0.778 | 0.747 | 1.06x |
+| silu | popcount | none | - | 0.151 | 0.155 | 0.521 | 0.676 | 0.650 | 0.92x |
+| silu | nap | sigmoid | all | 0.164 | 0.176 | 0.592 | 0.766 | 0.732 | 1.04x |
+| silu | nap | sigmoid | positive | 0.159 | 0.164 | 0.608 | 0.772 | 0.745 | 1.05x |
+| silu | nap | none | - | 0.151 | 0.154 | 0.494 | 0.647 | 0.623 | 0.88x |
+| gelu | none | sigmoid | all | 0.158 | 0.164 | 0.588 | 0.751 | 0.724 | 1.02x |
+| gelu | none | sigmoid | positive | 0.160 | 0.165 | 0.606 | 0.770 | 0.743 | 1.05x |
+| gelu | none | none | - | 0.151 | 0.153 | 0.495 | 0.648 | 0.624 | 0.88x |
+| gelu | popcount | sigmoid | all | 0.158 | 0.162 | 0.591 | 0.754 | 0.727 | 1.02x |
+| gelu | popcount | sigmoid | positive | 0.159 | 0.167 | 0.613 | 0.779 | 0.751 | 1.06x |
+| gelu | popcount | none | - | 0.152 | 0.154 | 0.525 | 0.679 | 0.656 | 0.92x |
+| gelu | nap | sigmoid | all | 0.158 | 0.166 | 0.591 | 0.755 | 0.725 | 1.03x |
+| gelu | nap | sigmoid | positive | 0.159 | 0.170 | 0.608 | 0.777 | 0.744 | 1.06x |
+| gelu | nap | none | - | 0.151 | 0.154 | 0.496 | 0.650 | 0.626 | 0.88x |

@@ -1,0 +1,49 @@
+geometry mlp {'h_in': 1, 'h_out': 1, 'tph': 384, 'nap': 1, 'd_in': 384, 'd_out': 384, 'anchor_mode': 'single'} B=8192, n=1, float32; train total = forward + backward, ms (median of 40); first row = the default score
+
+| margin_fn | margin_norm | score_gate | gate_bits | eval fwd ms | train fwd ms | train bwd ms | train total ms | GPU ms | vs default |
+|---|---|---|---|---|---|---|---|---|---|
+| abs | none | sigmoid | all | 0.462 | 0.499 | 6.744 | 7.246 | 7.112 | 1.00x |
+| abs | none | sigmoid | positive | 0.529 | 0.553 | 6.727 | 7.280 | 7.194 | 1.00x |
+| abs | none | none | - | 0.455 | 0.486 | 6.800 | 7.289 | 7.122 | 1.01x |
+| abs | popcount | sigmoid | all | 0.564 | 0.584 | 6.734 | 7.315 | 7.216 | 1.01x |
+| abs | popcount | sigmoid | positive | 0.538 | 0.564 | 6.777 | 7.352 | 7.244 | 1.01x |
+| abs | popcount | none | - | 0.459 | 0.489 | 6.843 | 7.335 | 7.128 | 1.01x |
+| abs | nap | sigmoid | all | 0.467 | 0.500 | 6.832 | 7.333 | 7.176 | 1.01x |
+| abs | nap | sigmoid | positive | 0.542 | 0.572 | 6.774 | 7.355 | 7.248 | 1.01x |
+| abs | nap | none | - | 0.456 | 0.487 | 6.796 | 7.285 | 7.133 | 1.01x |
+| relu | none | sigmoid | all | 0.465 | 0.498 | 6.834 | 7.331 | 7.161 | 1.01x |
+| relu | none | sigmoid | positive | 0.537 | 0.556 | 6.783 | 7.343 | 7.192 | 1.01x |
+| relu | none | none | - | 0.458 | 0.486 | 6.772 | 7.258 | 7.083 | 1.00x |
+| relu | popcount | sigmoid | all | 0.471 | 0.503 | 6.825 | 7.331 | 7.157 | 1.01x |
+| relu | popcount | sigmoid | positive | 0.572 | 0.604 | 6.749 | 7.349 | 7.251 | 1.01x |
+| relu | popcount | none | - | 0.464 | 0.493 | 6.847 | 7.342 | 7.166 | 1.01x |
+| relu | nap | sigmoid | all | 0.471 | 0.503 | 6.835 | 7.337 | 7.181 | 1.01x |
+| relu | nap | sigmoid | positive | 0.576 | 0.599 | 6.746 | 7.345 | 7.276 | 1.01x |
+| relu | nap | none | - | 0.461 | 0.491 | 6.815 | 7.306 | 7.122 | 1.01x |
+| relu2 | none | sigmoid | all | 0.466 | 0.498 | 6.811 | 7.309 | 7.111 | 1.01x |
+| relu2 | none | sigmoid | positive | 0.538 | 0.565 | 6.771 | 7.338 | 7.211 | 1.01x |
+| relu2 | none | none | - | 0.459 | 0.487 | 6.783 | 7.269 | 7.055 | 1.00x |
+| relu2 | popcount | sigmoid | all | 0.473 | 0.505 | 6.821 | 7.329 | 7.164 | 1.01x |
+| relu2 | popcount | sigmoid | positive | 0.577 | 0.599 | 6.773 | 7.360 | 7.286 | 1.02x |
+| relu2 | popcount | none | - | 0.465 | 0.496 | 6.835 | 7.334 | 7.167 | 1.01x |
+| relu2 | nap | sigmoid | all | 0.473 | 0.504 | 6.828 | 7.330 | 7.165 | 1.01x |
+| relu2 | nap | sigmoid | positive | 0.558 | 0.591 | 6.782 | 7.362 | 7.264 | 1.02x |
+| relu2 | nap | none | - | 0.462 | 0.493 | 6.801 | 7.293 | 7.100 | 1.01x |
+| silu | none | sigmoid | all | 0.548 | 0.583 | 6.760 | 7.344 | 7.268 | 1.01x |
+| silu | none | sigmoid | positive | 0.492 | 0.514 | 6.914 | 7.434 | 7.264 | 1.03x |
+| silu | none | none | - | 0.547 | 0.581 | 6.709 | 7.290 | 7.196 | 1.01x |
+| silu | popcount | sigmoid | all | 0.580 | 0.610 | 6.857 | 7.465 | 7.357 | 1.03x |
+| silu | popcount | sigmoid | positive | 0.542 | 0.567 | 6.876 | 7.451 | 7.312 | 1.03x |
+| silu | popcount | none | - | 0.478 | 0.496 | 6.807 | 7.292 | 7.133 | 1.01x |
+| silu | nap | sigmoid | all | 0.553 | 0.587 | 6.732 | 7.319 | 7.240 | 1.01x |
+| silu | nap | sigmoid | positive | 0.526 | 0.557 | 6.914 | 7.466 | 7.334 | 1.03x |
+| silu | nap | none | - | 0.476 | 0.493 | 6.789 | 7.280 | 7.140 | 1.00x |
+| gelu | none | sigmoid | all | 0.564 | 0.593 | 6.861 | 7.456 | 7.386 | 1.03x |
+| gelu | none | sigmoid | positive | 0.574 | 0.605 | 6.710 | 7.315 | 7.218 | 1.01x |
+| gelu | none | none | - | 0.531 | 0.558 | 6.711 | 7.269 | 7.161 | 1.00x |
+| gelu | popcount | sigmoid | all | 0.583 | 0.603 | 6.822 | 7.416 | 7.359 | 1.02x |
+| gelu | popcount | sigmoid | positive | 0.585 | 0.606 | 6.737 | 7.330 | 7.257 | 1.01x |
+| gelu | popcount | none | - | 0.547 | 0.575 | 6.732 | 7.313 | 7.213 | 1.01x |
+| gelu | nap | sigmoid | all | 0.581 | 0.619 | 6.835 | 7.461 | 7.399 | 1.03x |
+| gelu | nap | sigmoid | positive | 0.591 | 0.613 | 6.730 | 7.344 | 7.255 | 1.01x |
+| gelu | nap | none | - | 0.529 | 0.566 | 6.723 | 7.290 | 7.176 | 1.01x |

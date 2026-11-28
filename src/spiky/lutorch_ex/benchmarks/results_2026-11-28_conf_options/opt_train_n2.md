@@ -1,0 +1,49 @@
+geometry train {'h_in': 8, 'h_out': 8, 'tph': 64, 'nap': 8, 'd_in': 48, 'd_out': 48, 'anchor_mode': 'single'} B=32768, n=2, float32; train total = forward + backward, ms (median of 40); first row = the default score
+
+| margin_fn | margin_norm | score_gate | gate_bits | eval fwd ms | train fwd ms | train bwd ms | train total ms | GPU ms | vs default |
+|---|---|---|---|---|---|---|---|---|---|
+| abs | none | sigmoid | all | 0.949 | 1.007 | 3.326 | 4.332 | 4.251 | 1.00x |
+| abs | none | sigmoid | positive | 0.956 | 1.030 | 3.371 | 4.400 | 4.322 | 1.02x |
+| abs | none | none | - | 0.924 | 0.984 | 3.113 | 4.098 | 4.032 | 0.95x |
+| abs | popcount | sigmoid | all | 0.950 | 1.023 | 3.368 | 4.391 | 4.314 | 1.01x |
+| abs | popcount | sigmoid | positive | 0.954 | 1.028 | 3.386 | 4.415 | 4.336 | 1.02x |
+| abs | popcount | none | - | 0.927 | 0.986 | 3.123 | 4.110 | 4.054 | 0.95x |
+| abs | nap | sigmoid | all | 0.949 | 1.024 | 3.358 | 4.383 | 4.309 | 1.01x |
+| abs | nap | sigmoid | positive | 0.951 | 1.026 | 3.380 | 4.406 | 4.330 | 1.02x |
+| abs | nap | none | - | 0.926 | 0.984 | 3.113 | 4.096 | 4.034 | 0.95x |
+| relu | none | sigmoid | all | 0.955 | 1.030 | 3.380 | 4.410 | 4.332 | 1.02x |
+| relu | none | sigmoid | positive | 0.953 | 1.027 | 3.369 | 4.396 | 4.323 | 1.01x |
+| relu | none | none | - | 0.926 | 0.984 | 3.114 | 4.098 | 4.040 | 0.95x |
+| relu | popcount | sigmoid | all | 0.956 | 1.031 | 3.394 | 4.426 | 4.347 | 1.02x |
+| relu | popcount | sigmoid | positive | 0.956 | 1.029 | 3.390 | 4.421 | 4.336 | 1.02x |
+| relu | popcount | none | - | 0.926 | 0.987 | 3.131 | 4.117 | 4.054 | 0.95x |
+| relu | nap | sigmoid | all | 0.951 | 1.025 | 3.383 | 4.408 | 4.342 | 1.02x |
+| relu | nap | sigmoid | positive | 0.949 | 1.022 | 3.382 | 4.405 | 4.330 | 1.02x |
+| relu | nap | none | - | 0.927 | 0.987 | 3.119 | 4.108 | 4.049 | 0.95x |
+| relu2 | none | sigmoid | all | 0.955 | 1.030 | 3.376 | 4.407 | 4.336 | 1.02x |
+| relu2 | none | sigmoid | positive | 0.955 | 1.026 | 3.379 | 4.407 | 4.343 | 1.02x |
+| relu2 | none | none | - | 0.927 | 0.984 | 3.119 | 4.098 | 4.050 | 0.95x |
+| relu2 | popcount | sigmoid | all | 0.958 | 1.033 | 3.392 | 4.427 | 4.347 | 1.02x |
+| relu2 | popcount | sigmoid | positive | 0.950 | 1.024 | 3.407 | 4.432 | 4.355 | 1.02x |
+| relu2 | popcount | none | - | 0.930 | 0.988 | 3.142 | 4.130 | 4.063 | 0.95x |
+| relu2 | nap | sigmoid | all | 0.956 | 1.030 | 3.383 | 4.413 | 4.340 | 1.02x |
+| relu2 | nap | sigmoid | positive | 0.949 | 1.023 | 3.389 | 4.414 | 4.332 | 1.02x |
+| relu2 | nap | none | - | 0.928 | 0.989 | 3.123 | 4.112 | 4.047 | 0.95x |
+| silu | none | sigmoid | all | 0.966 | 1.047 | 3.511 | 4.558 | 4.479 | 1.05x |
+| silu | none | sigmoid | positive | 0.964 | 1.044 | 3.553 | 4.599 | 4.518 | 1.06x |
+| silu | none | none | - | 0.937 | 1.004 | 3.262 | 4.266 | 4.193 | 0.98x |
+| silu | popcount | sigmoid | all | 0.965 | 1.044 | 3.526 | 4.568 | 4.500 | 1.05x |
+| silu | popcount | sigmoid | positive | 0.965 | 1.044 | 3.576 | 4.622 | 4.551 | 1.07x |
+| silu | popcount | none | - | 0.941 | 1.007 | 3.280 | 4.288 | 4.229 | 0.99x |
+| silu | nap | sigmoid | all | 0.965 | 1.044 | 3.516 | 4.560 | 4.487 | 1.05x |
+| silu | nap | sigmoid | positive | 0.963 | 1.042 | 3.560 | 4.604 | 4.532 | 1.06x |
+| silu | nap | none | - | 0.938 | 1.005 | 3.272 | 4.269 | 4.220 | 0.99x |
+| gelu | none | sigmoid | all | 0.976 | 1.056 | 3.535 | 4.591 | 4.523 | 1.06x |
+| gelu | none | sigmoid | positive | 0.974 | 1.053 | 3.596 | 4.650 | 4.583 | 1.07x |
+| gelu | none | none | - | 0.946 | 1.013 | 3.285 | 4.300 | 4.230 | 0.99x |
+| gelu | popcount | sigmoid | all | 0.973 | 1.051 | 3.553 | 4.605 | 4.528 | 1.06x |
+| gelu | popcount | sigmoid | positive | 0.968 | 1.048 | 3.617 | 4.666 | 4.594 | 1.08x |
+| gelu | popcount | none | - | 0.948 | 1.016 | 3.312 | 4.327 | 4.246 | 1.00x |
+| gelu | nap | sigmoid | all | 0.969 | 1.047 | 3.538 | 4.586 | 4.513 | 1.06x |
+| gelu | nap | sigmoid | positive | 0.967 | 1.048 | 3.603 | 4.653 | 4.578 | 1.07x |
+| gelu | nap | none | - | 0.946 | 1.010 | 3.287 | 4.286 | 4.229 | 0.99x |
