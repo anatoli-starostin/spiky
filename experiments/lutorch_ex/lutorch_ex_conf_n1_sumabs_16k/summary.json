@@ -1,0 +1,9 @@
+{
+  "exp_name": "lutorch_ex_conf_n1_sumabs_16k",
+  "cart": "conf_n1",
+  "best_val_bpb": 1.1833502199499908,
+  "total_params": 68237568,
+  "peak_gb": 7.634,
+  "hours": 0.7369,
+  "n_steps": 16000
+}

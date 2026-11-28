@@ -6,9 +6,11 @@ Same sign-bit addressing as the Manifesto family — per table, ``n = nap`` anch
 of a soft blend, the hard read is gated by a differentiable **confidence score** of the margin
 magnitudes:
 
-    s_t = (Σ_j |u_j|) · exp( γ · Σ_j logσ(β·|u_j|) )          # LookupFFN's learned-margin score
+    s_t = (Σ_j |u_j|) · exp( γ · Σ_j logσ(β·|u_j|) )          # LookupFFN's learned-margin score (the default)
     y   = Σ_t s_t · W_t[c_t]                                  # read_top_n = 1
 
+generalised (``margin_fn`` / ``margin_norm`` / ``score_gate`` / ``gate_bits``, see ConfidenceBase) to
+``s_t = A·G`` with ``A = (Σ_j m(u_j)) / D`` (``m`` applied to the signed margin) and the gate ``G`` as above or 1;
 with ``β = exp(confidence_log_beta)``, ``γ = exp(confidence_log_gamma)`` learned per layer (there
 is no additive log-gain ``g``: frozen at 0, ``exp(0)=1``, it would do nothing). At ``read_top_n = 2`` the read
 is a two-cell τ-blend between the addressed cell ``c`` and its least-confident-bit
@@ -52,6 +54,22 @@ from .confidence_base import ConfidenceBase
 from .reference_base import ReferenceForward
 
 
+def _relu2(u: torch.Tensor) -> torch.Tensor:
+    r = F.relu(u)
+    return r * r
+
+
+#: The margin functions m (all with m(0) = 0), on the signed probe value. ``abs`` evaluates ``u.abs()`` as always, so the
+#: default score is bitwise the original; ``gelu`` is the exact (erf) form.
+MARGIN_FNS = {
+    "abs": torch.abs,
+    "relu": F.relu,
+    "relu2": _relu2,
+    "silu": F.silu,
+    "gelu": lambda u: F.gelu(u, approximate="none"),
+}
+
+
 class ConfidenceLUT(ReferenceForward, ConfidenceBase):
     """Confidence-scored reference cartridge; see the module docstring. Arguments: those of
     :class:`~spiky.lutorch_ex.cartridges.confidence_base.ConfidenceBase`."""
@@ -64,12 +82,24 @@ class ConfidenceLUT(ReferenceForward, ConfidenceBase):
     # -- the confidence-specific pieces: the confidence score and the blend weight ---------
 
     def _score(self, u: torch.Tensor) -> torch.Tensor:
-        """Confidence score ``s_t = (Σ_j|u_j|)·exp(γ·Σ_j logσ(β|u_j|))`` from margins ``u``
-        ``[B, G, tph, nap]`` -> ``[B, G, tph]``. Taken in the margins' dtype."""
-        m = u.abs()
-        beta = self.confidence_log_beta.to(m.dtype).exp()
-        gamma = self.confidence_log_gamma.to(m.dtype).exp()
-        return m.sum(dim=-1) * torch.exp(gamma * F.logsigmoid(beta * m).sum(dim=-1))
+        """Confidence score ``s_t = A·G`` from margins ``u`` ``[B, G, tph, nap]`` -> ``[B, G, tph]``, with
+        ``A = (Σ_j m(u_j)) / D`` and ``G = exp(γ·Σ_j logσ(β|u_j|))`` (1 without the gate; over the probes with
+        ``m(u_j) > 0`` for ``gate_bits="positive"``); ``m`` is the margin function (on the signed ``u``), ``D`` the
+        margin_norm. The defaults give ``(Σ_j|u_j|)·exp(γ·Σ_j logσ(β|u_j|))``. Taken in the margins' dtype."""
+        mu = MARGIN_FNS[self.margin_fn](u)                    # applied to the signed u
+        A = mu.sum(dim=-1)
+        if self.margin_norm == "popcount":
+            A = A / (mu > 0).sum(dim=-1).clamp_min(1).to(A.dtype)      # D is an integer count: no gradient
+        elif self.margin_norm == "nap":
+            A = A / u.shape[-1]
+        if self.score_gate == "sigmoid":
+            beta = self.confidence_log_beta.to(u.dtype).exp()
+            gamma = self.confidence_log_gamma.to(u.dtype).exp()
+            ls = F.logsigmoid(beta * u.abs())                 # the gate always sees |u_j|, whatever m is
+            if self.gate_bits == "positive":
+                ls = ls * (mu > 0)
+            A = A * torch.exp(gamma * ls.sum(dim=-1))
+        return A
 
     def _blend_v(self, u_abs_star: torch.Tensor) -> torch.Tensor:
         """Two-cell blend weight ``v = σ(-2|u_{j*}|/τ) ∈ (0, ½]`` (read_top_n == 2)."""

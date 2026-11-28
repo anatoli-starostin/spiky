@@ -2,7 +2,9 @@
 (``csrc/fused_confidence.cu``).
 
 Same parameters, numerics, state_dict and interface as :class:`ConfidenceLUT` (read_top_n 1 and 2, pairs and single
-anchors, table dropout, learnable or frozen β / γ / τ); both build on
+anchors, table dropout, learnable or frozen β / γ / τ, and the score options ``margin_fn`` / ``margin_norm`` /
+``score_gate`` / ``gate_bits``: compile-time template parameters of the kernels, one extension build per option
+combination, the default combination being the original kernels); both build on
 :class:`~spiky.lutorch_ex.cartridges.confidence_base.ConfidenceBase`, neither inherits the other's forward. Instead of
 torch.compile + Inductor (a dozen kernels per training step, counted in 463284aa), one forward and one backward kernel
 each run the whole cartridge: addressing, confidence score, blend weight, score-weighted read, and on the backward the
@@ -36,7 +38,7 @@ from __future__ import annotations
 import torch
 
 from ._cuda_ext import CudaKnobs
-from ._fused_confidence_cuda import FusedConfidence, require_cuda
+from ._fused_confidence_cuda import FusedConfidence, option_codes, require_cuda
 from .confidence_base import ConfidenceBase
 
 class FusedConfidenceLUT(ConfidenceBase):
@@ -85,9 +87,12 @@ class FusedConfidenceLUT(ConfidenceBase):
         out_bf16 = z.dtype == torch.bfloat16 and self.spec.h_out == self.spec.n_groups
         keep = self._keep_flags(x.shape[0], x.device)
         keep_scale = 1.0 / (1.0 - self.table_dropout_rate)
-        log_tau = self.log_read_tau if self.read_top_n == 2 else self.confidence_log_beta
-        grp = FusedConfidence.apply(z, self.weights, self.confidence_log_beta.float(),
-                                    self.confidence_log_gamma.float(), log_tau.float(),
+        # The scalars the score does not use are passed as None (no beta / gamma without the gate, no tau at n = 1).
+        gate = self.score_gate == "sigmoid"
+        grp = FusedConfidence.apply(z, self.weights,
+                                    self.confidence_log_beta.float() if gate else None,
+                                    self.confidence_log_gamma.float() if gate else None,
+                                    self.log_read_tau.float() if self.read_top_n == 2 else None,
                                     self._anc_a16, self._anc_b16, keep, keep_scale, self.spec.nap,
-                                    self.read_top_n, self.knobs, out_bf16)
+                                    self.read_top_n, self.knobs, out_bf16, option_codes(self))
         return self._route(grp, x).to(x.dtype)

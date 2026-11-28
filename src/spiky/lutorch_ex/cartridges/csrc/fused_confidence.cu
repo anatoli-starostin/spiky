@@ -10,6 +10,11 @@
 // Nothing per-table goes through global memory: the address, score, mask and margins live in registers / shared
 // memory, and the backward recomputes them from z instead of saving them.
 //
+// Score options (compile-time template parameters MF / NM / GT, see "Score options" below): the margin function m, the
+// normalisation D of the margin sum and the gate. The extension is built once per option triple (the Python side picks
+// the module; CONF_MF / CONF_NM / CONF_GT are -D macros that default to the default score), so the default module
+// instantiates exactly the kernels it always did.
+//
 // Launch knobs (host side, see _fused_confidence_cuda.py): threads per CTA (forward and backward separately), rows per
 // CTA, vector width VEC (1, 2, 4; 8 for bfloat16) and whether the weight-gradient scatter uses vector atomics (sm_90+).
 //
@@ -30,9 +35,45 @@
 #include <cstdint>
 #include <type_traits>
 
+// ---- Score options ---------------------------------------------------------------------------------------------
+//   s = A * G,  A = (sum_j m(u_j)) / D,  G = exp(gamma * sum_{j in S} logsigmoid(beta |u_j|))  (1 without the gate)
+// MF: margin function m (applied to the SIGNED u); NM: D = 1 / max(#{m>0}, 1) / nap; GT: no gate, sigmoid gate over all
+// probes, sigmoid gate over the probes with m(u_j) > 0 only.
+enum MarginFn { MF_ABS = 0, MF_RELU = 1, MF_RELU2 = 2, MF_SILU = 3, MF_GELU = 4 };
+enum MarginNorm { NM_NONE = 0, NM_POPCOUNT = 1, NM_NAP = 2 };
+enum ScoreGate { GT_NONE = 0, GT_ALL = 1, GT_POS = 2 };
+#ifndef CONF_MF
+#define CONF_MF 0
+#endif
+#ifndef CONF_NM
+#define CONF_NM 0
+#endif
+#ifndef CONF_GT
+#define CONF_GT 1
+#endif
+
 namespace {
 
 constexpr int MAX_NAP = 16;
+
+// m(u) and m'(u) (m'(0) = 0 for abs and relu, sgn(0) = 0).
+template <int MF> __device__ inline float margin_fn(float u, float a) {   // a = |u|
+    if constexpr (MF == MF_ABS) return a;
+    else if constexpr (MF == MF_RELU) return fmaxf(u, 0.f);
+    else if constexpr (MF == MF_RELU2) { const float r = fmaxf(u, 0.f); return r * r; }
+    else if constexpr (MF == MF_SILU) return u / (1.f + expf(-u));
+    else return 0.5f * u * (1.f + erff(u * 0.70710678118654752f));            // exact (erf) GELU
+}
+template <int MF> __device__ inline float margin_grad(float u) {
+    if constexpr (MF == MF_ABS) return float((u > 0.f) - (u < 0.f));
+    else if constexpr (MF == MF_RELU) return u > 0.f ? 1.f : 0.f;
+    else if constexpr (MF == MF_RELU2) return 2.f * fmaxf(u, 0.f);
+    else if constexpr (MF == MF_SILU) { const float sg = 1.f / (1.f + expf(-u)); return sg * (1.f + u * (1.f - sg)); }
+    else {
+        const float cdf = 0.5f * (1.f + erff(u * 0.70710678118654752f));
+        return cdf + u * 0.39894228040143268f * expf(-0.5f * u * u);       // Phi(u) + u phi(u)
+    }
+}
 
 struct Params {
     const float* z;          // [B, G, d_in], float32 input (nullptr when bfloat16)
@@ -135,35 +176,72 @@ __device__ inline void atomic_add_vec(float* dst, const float (&v)[VEC], bool ve
     for (int k = 0; k < VEC; ++k) atomicAdd(dst + k, v[k]);
 }
 
-// Phase A, shared by forward and backward: one table's address, score and blend weight.
-// Writes cs/cas (flat W rows), w1/w2 (the read weights) and, when us != nullptr, the margins.
-template <int N>
-__device__ inline void address_table(const Params& p, int g, int b, int t, const float* zs, const int16_t* sa,
-                                     const int16_t* sb, float beta, float gamma, float tau,
-                                     int* cs, int* cas, float* w1, float* w2, float* us) {
-    const int nap = p.nap;
-    float M = 0.f, L = 0.f, mstar = INFINITY;
-    int c = 0, jstar = 0;
+// The per-table reductions shared by the forward and the backward: M = sum_j m(u_j), the popcount k of the probes with
+// m > 0 (only counted when needed), L = the gate's sum of logsigmoid(beta |u_j|) over the gate's probes, the least
+// confident probe (first minimum of |u|), and the address bits. `us` (if given) stores the margins.
+template <int MF, int NM, int GT>
+struct TableAcc {
+    float M = 0.f, L = 0.f, mstar = INFINITY, sig_m = 0.f;
+    int c = 0, jstar = 0, k = 0;
+};
+
+template <int MF, int NM, int GT, bool BWD>
+__device__ inline TableAcc<MF, NM, GT> reduce_table(int nap, int t, const float* zs, const int16_t* sa, const int16_t* sb,
+                                                    float beta, float* us) {
+    TableAcc<MF, NM, GT> r;
 #pragma unroll
     for (int j = 0; j < MAX_NAP; ++j) {
         if (j < nap) {
             const int i = t * nap + j;
-            const float u = zs[sa[i]] - (sb ? zs[sb[i]] : 0.f);
-            if (us) us[i] = u;
-            c |= int(u > 0.f) << (nap - 1 - j);
-            const float m = fabsf(u);
-            M += m;
-            L += log_sigmoid(beta * m);
-            if (m < mstar) { mstar = m; jstar = j; }       // first minimum, as torch.min
+            const float u = us && BWD ? us[i] : zs[sa[i]] - (sb ? zs[sb[i]] : 0.f);
+            if (us && !BWD) us[i] = u;
+            r.c |= int(u > 0.f) << (nap - 1 - j);
+            const float a = fabsf(u);
+            const float mj = margin_fn<MF>(u, a);
+            r.M += mj;
+            if constexpr (NM == NM_POPCOUNT && MF != MF_RELU) r.k += (mj > 0.f);
+            if constexpr (GT == GT_ALL) {
+                r.L += log_sigmoid(beta * a);
+                if constexpr (BWD) r.sig_m += a / (1.f + expf(beta * a));            // sigma(-beta a) * a
+            } else if constexpr (GT == GT_POS) {
+                if (mj > 0.f) {
+                    r.L += log_sigmoid(beta * a);
+                    if constexpr (BWD) r.sig_m += a / (1.f + expf(beta * a));
+                }
+            }
+            if (a < r.mstar) { r.mstar = a; r.jstar = j; }      // first minimum, as torch.min
         }
     }
-    float s = M * expf(gamma * L);
+    if constexpr (NM == NM_POPCOUNT && MF == MF_RELU) r.k = __popc(r.c);   // relu: m(u) > 0 <=> u > 0 <=> the address bit
+    return r;
+}
+
+// D, the normaliser of the margin sum (1 for NM_NONE: no division is emitted).
+template <int NM>
+__device__ inline float norm_divisor(int nap, int k) {
+    if constexpr (NM == NM_POPCOUNT) return float(k > 1 ? k : 1);
+    else if constexpr (NM == NM_NAP) return float(nap);
+    else return 1.f;
+}
+
+// Phase A, shared by forward and backward: one table's address, score and blend weight.
+// Writes cs/cas (flat W rows), w1/w2 (the read weights) and, when us != nullptr, the margins.
+template <int N, int MF, int NM, int GT>
+__device__ inline void address_table(const Params& p, int g, int b, int t, const float* zs, const int16_t* sa,
+                                     const int16_t* sb, float beta, float gamma, float tau,
+                                     int* cs, int* cas, float* w1, float* w2, float* us) {
+    const int nap = p.nap;
+    const TableAcc<MF, NM, GT> r = reduce_table<MF, NM, GT, false>(nap, t, zs, sa, sb, beta, us);
+    float A = r.M;
+    if constexpr (NM != NM_NONE) A = A / norm_divisor<NM>(nap, r.k);
+    float s = A;
+    if constexpr (GT != GT_NONE) s = A * expf(gamma * r.L);
     if (p.keep) s *= p.keep[((size_t)b * p.G + g) * p.tph + t] ? p.keep_scale : 0.f;
     const int base = (g * p.tph + t) << nap;
-    cs[t] = base + c;
+    cs[t] = base + r.c;
     if constexpr (N == 2) {
-        const float v = 1.f / (1.f + expf(2.f * mstar / tau));   // sigmoid(-2 |u_j*| / tau)
-        cas[t] = base + (c ^ (1 << (nap - 1 - jstar)));
+        const float v = 1.f / (1.f + expf(2.f * r.mstar / tau));   // sigmoid(-2 |u_j*| / tau)
+        cas[t] = base + (r.c ^ (1 << (nap - 1 - r.jstar)));
         w1[t] = s * (1.f - v);
         w2[t] = s * v;
     } else {
@@ -171,7 +249,7 @@ __device__ inline void address_table(const Params& p, int g, int b, int t, const
     }
 }
 
-template <int N, int VEC, typename T>
+template <int N, int VEC, typename T, int MF, int NM, int GT>
 __global__ void confidence_fwd_kernel(Params p, float* __restrict__ out, __nv_bfloat16* __restrict__ outb) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     const int nchunk = p.d_out / VEC;
@@ -194,7 +272,7 @@ __global__ void confidence_fwd_kernel(Params p, float* __restrict__ out, __nv_bf
         sa[i] = p.anc_a[(size_t)g * an + i];
         if (sb) sb[i] = p.anc_b[(size_t)g * an + i];
     }
-    const float beta = expf(*p.log_beta), gamma = expf(*p.log_gamma);
+    const float beta = (GT != GT_NONE) ? expf(*p.log_beta) : 0.f, gamma = (GT != GT_NONE) ? expf(*p.log_gamma) : 0.f;
     const float tau = (N == 2) ? expf(*p.log_tau) : 1.f;
     const int stripe = tid / nchunk, chunk = tid % nchunk;
 
@@ -205,7 +283,7 @@ __global__ void confidence_fwd_kernel(Params p, float* __restrict__ out, __nv_bf
         for (int i = tid; i < p.d_in; i += bd) zs[i] = load_z(p, row * p.d_in + i);
         __syncthreads();
         for (int t = tid; t < p.tph; t += bd)
-            address_table<N>(p, g, b, t, zs, sa, sb, beta, gamma, tau, cs, cas, w1, w2, nullptr);
+            address_table<N, MF, NM, GT>(p, g, b, t, zs, sa, sb, beta, gamma, tau, cs, cas, w1, w2, nullptr);
         __syncthreads();
         if (stripe < nstripe) {
             float acc[VEC] = {};
@@ -248,7 +326,7 @@ __device__ inline float block_sum(float v, float* red) {
     return s;                                             // valid in thread 0
 }
 
-template <int N, int VEC, typename T>
+template <int N, int VEC, typename T, int MF, int NM, int GT>
 __global__ void confidence_bwd_kernel(Params p, const float* __restrict__ go, float* __restrict__ gW,
                                       float* __restrict__ gz, __nv_bfloat16* __restrict__ gzb,
                                       float* __restrict__ gscal, bool vec_atomics) {
@@ -286,7 +364,7 @@ __global__ void confidence_bwd_kernel(Params p, const float* __restrict__ go, fl
         sa[i] = p.anc_a[(size_t)g * an + i];
         if (sb) sb[i] = p.anc_b[(size_t)g * an + i];
     }
-    const float beta = expf(*p.log_beta), gamma = expf(*p.log_gamma);
+    const float beta = (GT != GT_NONE) ? expf(*p.log_beta) : 0.f, gamma = (GT != GT_NONE) ? expf(*p.log_gamma) : 0.f;
     const float tau = (N == 2) ? expf(*p.log_tau) : 1.f;
     const int stripe = tid / nchunk, chunk = tid % nchunk;
     float g_lbeta = 0.f, g_lgamma = 0.f, g_ltau = 0.f;   // this thread's share of the scalar gradients
@@ -299,7 +377,7 @@ __global__ void confidence_bwd_kernel(Params p, const float* __restrict__ go, fl
         for (int i = tid; i < p.d_out; i += bd) gos[i] = go[row * p.d_out + i];
         __syncthreads();
         for (int t = tid; t < p.tph; t += bd) {
-            address_table<N>(p, g, b, t, zs, sa, sb, beta, gamma, tau, cs, cas, w1, w2, us);
+            address_table<N, MF, NM, GT>(p, g, b, t, zs, sa, sb, beta, gamma, tau, cs, cas, w1, w2, us);
             rc[t] = 0.f;
             ra[t] = 0.f;
         }
@@ -332,20 +410,19 @@ __global__ void confidence_bwd_kernel(Params p, const float* __restrict__ go, fl
         __syncthreads();
         // Phase C: score / blend gradients -> margins -> the z row; scalar gradients.
         for (int t = tid; t < p.tph; t += bd) {
-            float M = 0.f, Lsum = 0.f, mstar = INFINITY, sig_m = 0.f;
-            int jstar = 0;
-#pragma unroll
-            for (int j = 0; j < MAX_NAP; ++j) {
-                if (j < nap) {
-                    const float m = fabsf(us[t * nap + j]);
-                    M += m;
-                    Lsum += log_sigmoid(beta * m);
-                    sig_m += m / (1.f + expf(beta * m));           // sigma(-beta m) * m
-                    if (m < mstar) { mstar = m; jstar = j; }
-                }
+            const TableAcc<MF, NM, GT> r = reduce_table<MF, NM, GT, true>(nap, t, zs, sa, sb, beta, us);
+            const int jstar = r.jstar;
+            const float mstar = r.mstar;
+            float A = r.M;
+            float invD = 1.f;
+            if constexpr (NM != NM_NONE) {
+                const float D = norm_divisor<NM>(nap, r.k);    // an integer count: no gradient
+                A = A / D;
+                invD = 1.f / D;
             }
-            const float E = expf(gamma * Lsum);
-            const float s = M * E;
+            float E = 1.f;
+            if constexpr (GT != GT_NONE) E = expf(gamma * r.L);
+            const float s = A * E;
             float mk = 1.f;
             if (p.keep) mk = p.keep[row * p.tph + t] ? p.keep_scale : 0.f;
             float g_s, g_v = 0.f, v = 0.f;
@@ -356,20 +433,38 @@ __global__ void confidence_bwd_kernel(Params p, const float* __restrict__ go, fl
             } else {
                 g_s = rc[t] * mk;
             }
-            const float gsg = g_s * s * gamma;
-            g_lbeta += gsg * beta * sig_m;
-            g_lgamma += gsg * Lsum;
+            float gsg = 0.f;                                   // g_s * s * gamma: the gate's gradient scale
+            if constexpr (GT != GT_NONE) {
+                gsg = g_s * s * gamma;
+                g_lbeta += gsg * beta * r.sig_m;
+                g_lgamma += gsg * r.L;
+            }
             const float dv_dm = (N == 2) ? g_v * (-2.f / tau) * v * (1.f - v) : 0.f;
             if constexpr (N == 2) g_ltau += g_v * v * (1.f - v) * 2.f * mstar / tau;
+            float gA = g_s;                                    // d s / d m_j, before the m'(u_j) factor, without the gate
+            if constexpr (GT != GT_NONE) gA *= E;
+            if constexpr (NM != NM_NONE) gA *= invD;
 #pragma unroll
             for (int j = 0; j < MAX_NAP; ++j) {
                 if (j < nap) {
                     const int i = t * nap + j;
                     const float u = us[i];
-                    const float m = fabsf(u);
-                    float gm = g_s * E + gsg * beta / (1.f + expf(beta * m));
-                    if (j == jstar) gm += dv_dm;
-                    const float gu = gm * float((u > 0.f) - (u < 0.f));   // d|u|/du = sign(u), 0 at 0
+                    const float a = fabsf(u);
+                    const float sgn = float((u > 0.f) - (u < 0.f));        // d|u|/du, 0 at 0
+                    // gate term, over the gate's probes only: gamma beta (1 - sigma(beta |u_j|)) * (A G) * sgn(u_j)
+                    float gate = 0.f;
+                    if constexpr (GT == GT_ALL) gate = gsg * beta / (1.f + expf(beta * a));
+                    else if constexpr (GT == GT_POS) gate = margin_fn<MF>(u, a) > 0.f ? gsg * beta / (1.f + expf(beta * a)) : 0.f;
+                    float gu;
+                    if constexpr (MF == MF_ABS) {                  // m'(u) = sgn(u): one factor, the original expression
+                        float gm = gA + gate;
+                        if (j == jstar) gm += dv_dm;
+                        gu = gm * sgn;
+                    } else {
+                        float gm = gate;
+                        if (j == jstar) gm += dv_dm;
+                        gu = gA * margin_grad<MF>(u) + gm * sgn;
+                    }
                     atomicAdd(&gzs[sa[i]], gu);
                     if (sb) atomicAdd(&gzs[sb[i]], -gu);
                 }
@@ -383,8 +478,11 @@ __global__ void confidence_bwd_kernel(Params p, const float* __restrict__ go, fl
         __syncthreads();
     }
     // Per-CTA partials of the scalar gradients; summed on the host side (no contended global atomics).
-    float s0 = block_sum(g_lbeta, red);
-    float s1 = block_sum(g_lgamma, red);
+    float s0 = 0.f, s1 = 0.f;                              // no gate: no beta / gamma, no reductions
+    if constexpr (GT != GT_NONE) {
+        s0 = block_sum(g_lbeta, red);
+        s1 = block_sum(g_lgamma, red);
+    }
     float s2 = block_sum(g_ltau, red);
     if (tid == 0) {
         gscal[static_cast<int64_t>(blockIdx.x) * 3 + 0] = s0;
@@ -395,8 +493,8 @@ __global__ void confidence_bwd_kernel(Params p, const float* __restrict__ go, fl
 
 Params make_params(const torch::Tensor& z, const torch::Tensor& anc_a, const c10::optional<torch::Tensor>& anc_b,
                    const torch::Tensor& W, const c10::optional<torch::Tensor>& keep, double keep_scale,
-                   const torch::Tensor& log_beta, const torch::Tensor& log_gamma, const torch::Tensor& log_tau,
-                   int nap, int rows_per_cta) {
+                   const c10::optional<torch::Tensor>& log_beta, const c10::optional<torch::Tensor>& log_gamma,
+                   const c10::optional<torch::Tensor>& log_tau, int nap, int rows_per_cta) {
     TORCH_CHECK(z.is_cuda() && (z.scalar_type() == torch::kFloat32 || z.scalar_type() == torch::kBFloat16) && z.is_contiguous()
                 && z.dim() == 3, "z: contiguous fp32 or bf16 CUDA [B, G, d_in]");
     TORCH_CHECK((W.scalar_type() == torch::kFloat32 || W.scalar_type() == torch::kBFloat16) && W.is_contiguous() && W.dim() == 2,
@@ -416,9 +514,16 @@ Params make_params(const torch::Tensor& z, const torch::Tensor& anc_a, const c10
         TORCH_CHECK(keep->scalar_type() == torch::kBool && keep->is_contiguous() && keep->numel() == z.size(0) * z.size(1) * anc_a.size(1),
                     "keep: contiguous bool [B, G, tph]");
     p.keep = keep.has_value() ? reinterpret_cast<const uint8_t*>(keep->data_ptr()) : nullptr;
-    p.log_beta = log_beta.data_ptr<float>();
-    p.log_gamma = log_gamma.data_ptr<float>();
-    p.log_tau = log_tau.data_ptr<float>();
+    // 0-dim float32 scalars; absent (None) when this build's score does not use them: beta / gamma without the gate, tau
+    // at read_top_n = 1.
+    TORCH_CHECK(CONF_GT == GT_NONE || (log_beta.has_value() && log_gamma.has_value()),
+                "log_beta / log_gamma are required by a build with the sigmoid gate");
+    for (const auto* sc : {&log_beta, &log_gamma, &log_tau})
+        TORCH_CHECK(!sc->has_value() || (sc->value().scalar_type() == torch::kFloat32 && sc->value().numel() == 1),
+                    "log_beta / log_gamma / log_tau: float32 scalars");
+    p.log_beta = log_beta.has_value() ? log_beta->data_ptr<float>() : nullptr;
+    p.log_gamma = log_gamma.has_value() ? log_gamma->data_ptr<float>() : nullptr;
+    p.log_tau = log_tau.has_value() ? log_tau->data_ptr<float>() : nullptr;
     p.keep_scale = float(keep_scale);
     p.B = z.size(0); p.G = z.size(1); p.d_in = z.size(2);
     p.tph = anc_a.size(1); p.nap = nap; p.d_out = W.size(1);
@@ -461,10 +566,12 @@ void dispatch_table(const torch::Tensor& W, Fn&& fn) {
 
 torch::Tensor confidence_fwd(torch::Tensor z, torch::Tensor anc_a, c10::optional<torch::Tensor> anc_b,
                              torch::Tensor W, c10::optional<torch::Tensor> keep, double keep_scale,
-                             torch::Tensor log_beta, torch::Tensor log_gamma, torch::Tensor log_tau,
+                             c10::optional<torch::Tensor> log_beta, c10::optional<torch::Tensor> log_gamma,
+                             c10::optional<torch::Tensor> log_tau,
                              int64_t nap, int64_t read_top_n,
                              int64_t threads, int64_t rows_per_cta, int64_t vec, bool out_bf16) {
     const c10::cuda::CUDAGuard guard(z.device());
+    TORCH_CHECK(read_top_n != 2 || log_tau.has_value(), "log_tau is required at read_top_n = 2");
     Params p = make_params(z, anc_a, anc_b, W, keep, keep_scale, log_beta, log_gamma, log_tau, nap, rows_per_cta);
     check_launch(threads, vec, p.d_out, W.scalar_type() == torch::kBFloat16);
     // float32 output for either table dtype, or bfloat16 when the caller asks (only for a bfloat16 input whose groups
@@ -482,7 +589,7 @@ torch::Tensor confidence_fwd(torch::Tensor z, torch::Tensor anc_a, c10::optional
             if constexpr (kV == 8 && std::is_same_v<T, float>) {
                 TORCH_CHECK(false, "vec 8 is bf16-only");
             } else {
-                auto k = confidence_fwd_kernel<kN, kV, T>;
+                auto k = confidence_fwd_kernel<kN, kV, T, CONF_MF, CONF_NM, CONF_GT>;
                 if (L.total > 48 * 1024) C10_CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L.total));
                 k<<<grid, threads, L.total, stream>>>(
                     p, out_bf16 ? nullptr : out.data_ptr<float>(),
@@ -497,10 +604,12 @@ torch::Tensor confidence_fwd(torch::Tensor z, torch::Tensor anc_a, c10::optional
 std::vector<torch::Tensor> confidence_bwd(torch::Tensor go, torch::Tensor z, torch::Tensor anc_a,
                                           c10::optional<torch::Tensor> anc_b, torch::Tensor W,
                                           c10::optional<torch::Tensor> keep, double keep_scale,
-                                          torch::Tensor log_beta, torch::Tensor log_gamma, torch::Tensor log_tau,
+                                          c10::optional<torch::Tensor> log_beta, c10::optional<torch::Tensor> log_gamma,
+                             c10::optional<torch::Tensor> log_tau,
                                           int64_t nap, int64_t read_top_n,
                                           int64_t threads, int64_t rows_per_cta, int64_t vec, bool vec_atomics) {
     const c10::cuda::CUDAGuard guard(z.device());
+    TORCH_CHECK(read_top_n != 2 || log_tau.has_value(), "log_tau is required at read_top_n = 2");
     Params p = make_params(z, anc_a, anc_b, W, keep, keep_scale, log_beta, log_gamma, log_tau, nap, rows_per_cta);
     check_launch(threads, vec, p.d_out, W.scalar_type() == torch::kBFloat16);
     TORCH_CHECK(go.is_contiguous() && go.scalar_type() == torch::kFloat32 && go.size(0) == p.B && go.size(1) == p.G
@@ -521,7 +630,7 @@ std::vector<torch::Tensor> confidence_bwd(torch::Tensor go, torch::Tensor z, tor
             if constexpr (kV == 8 && std::is_same_v<T, float>) {
                 TORCH_CHECK(false, "vec 8 is bf16-only");
             } else {
-                auto k = confidence_bwd_kernel<kN, kV, T>;
+                auto k = confidence_bwd_kernel<kN, kV, T, CONF_MF, CONF_NM, CONF_GT>;
                 if (L.total > 48 * 1024) C10_CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L.total));
                 k<<<grid, threads, L.total, stream>>>(p, go.data_ptr<float>(), gW.data_ptr<float>(),
                                                       zbf16 ? nullptr : gz.data_ptr<float>(),
@@ -535,6 +644,9 @@ std::vector<torch::Tensor> confidence_bwd(torch::Tensor go, torch::Tensor z, tor
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.attr("margin_fn") = CONF_MF;       // the score options this build was compiled for (checked by the Python side)
+    m.attr("margin_norm") = CONF_NM;
+    m.attr("score_gate") = CONF_GT;
     m.def("confidence_fwd", &confidence_fwd, "ConfidenceLUT fused forward (CUDA)");
     m.def("confidence_bwd", &confidence_bwd, "ConfidenceLUT fused backward (CUDA)");
 }
