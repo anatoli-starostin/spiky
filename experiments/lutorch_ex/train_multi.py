@@ -14,6 +14,7 @@ import torch, torch.nn as nn
 from nanochat.tokenizer import RustBPETokenizer, get_token_bytes
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
 from nanochat.common import get_base_dir
+from noproj_geometry import make_spec, make_proj
 from model_build import build_model
 from conf_score_cfg import conf_score_kwargs   # lut_conf_margin_fn / _margin_norm / _score_gate / _gate_bits (+ legacy lut_conf_score)
 from fixed_eval import evaluate_bpb_fixed, eval_config
@@ -30,6 +31,13 @@ except ImportError:
     FusedConfidenceLUT = None
 
 CART = os.environ["CART"]
+# Opt-in variants (default = the original model; see noproj_geometry.py): NO_INPUT_PROJ=1 -> no input projection,
+# fan-out geometry (h_in=1, h_out=h, d_in=n_embd: every head reads the WHOLE stream); ANCHOR_MODE=single -> LUTSpec
+# anchor_mode="single" (single probes z[a]>0; needs nap <= d_in).
+NO_INPUT_PROJ = os.environ.get("NO_INPUT_PROJ", "0") == "1"
+ANCHOR_MODE = os.environ.get("ANCHOR_MODE", "pairs")
+EXTRA_TAGS = [t for t in os.environ.get("EXTRA_TAGS", "").split(",") if t]   # replaces the default tags when set
+WANDB_PROJECT = os.environ.get("WANDB_PROJECT_OVERRIDE")                      # default: the tools' project (Spiky)
 _BUILDERS = {"fss_smooth": "FusedSoftSignSmoothLUT", "conf_n1": "ConfidenceLUT(read_top_n=1)",
              "fconf_n1": "FusedConfidenceLUT(read_top_n=1)", "fconf_n2": "FusedConfidenceLUT(read_top_n=2)",
              "conf_n2": "ConfidenceLUT(read_top_n=2)", "quant": "QuantisedConfidenceLUT(p2_int8, read_top_n=2)",
@@ -44,6 +52,7 @@ DEVICE = "cuda"
 torch.manual_seed(cfg["random_seed"])
 SEQ = cfg["seq_len"]; DEVICE_BS = cfg["device_batch_size"]; TOTAL_BS = cfg["total_batch_size"]
 N_STEPS = int(os.environ.get("SMOKE_STEPS", cfg["n_steps"]))
+DIVERGE_AFTER = int(os.environ.get("DIVERGE_AFTER_STEP", "0"))   # >0: stop (exit 42) when loss is NaN/inf or > 10 after this step
 EVAL_EVERY = int(os.environ.get("SMOKE_EVAL_EVERY", cfg["eval_every"])) if "SMOKE_STEPS" in os.environ else cfg["eval_every"]
 LR, WD, WARM = cfg["lr"], cfg["weight_decay"], cfg["lr_warmup_fraction"]
 TV_LAMBDA = float(cfg["lut_cell_smoothness"])          # 10.0
@@ -69,8 +78,7 @@ model = build_model(cb, VOCAB, device=DEVICE)
 
 
 def make_cart(seed):
-    spec = LUTSpec(h_in=cfg["lut_n_heads"], h_out=cfg["lut_n_heads"], tph=cfg["lut_tables_per_head"],
-                   nap=cfg["lut_n_anchor_pairs"], d_in=cfg["lut_inner_in_dim"], d_out=cfg["lut_inner_out_dim"])
+    spec = make_spec(cfg, NO_INPUT_PROJ, ANCHOR_MODE)
     base = dict(seed=seed, weight_init_std=cfg["lut_init_weights_noise"], table_dropout_rate=DROP)
     if CART in ("conf_n1", "conf_n2", "fconf_n1", "fconf_n2"):
         n = 1 if CART.endswith("n1") else 2
@@ -90,7 +98,7 @@ class LutorchExFFN(nn.Module):
     def __init__(self, n_embd, seed):
         super().__init__()
         self.cart = make_cart(seed)
-        self.proj = ProjectionMHL(self.cart, d_model=n_embd).float()      # fp32 island
+        self.proj = make_proj(self.cart, n_embd, NO_INPUT_PROJ).float()      # fp32 island
     def forward(self, x):
         return self.proj(x.float())
 
@@ -101,7 +109,7 @@ for i, b in enumerate(model.blocks):
     b.ffn = f; carts.append(f.cart)
 # NO manual init override: the library default (faithful OLD small-std) is now the main default.
 print(f"[init] CART={CART} ({_BUILDERS[CART]}) tables std(b0)={carts[0].weights.std().item():.6f} "
-      f"compress std(b0)={model.blocks[0].ffn.proj.compress.weight.std().item():.6f} "
+      f"compress std(b0)={'none' if NO_INPUT_PROJ else format(model.blocks[0].ffn.proj.compress.weight.std().item(), '.6f')} "
       f"decompress all_zero(b0)={bool((model.blocks[0].ffn.proj.decompress.weight==0).all().item())}")
 total_params = sum(p.numel() for p in model.parameters())
 print(f"CART={CART} blocks={len(model.blocks)} carts={len(carts)} params={total_params:,} "
@@ -141,6 +149,7 @@ def save_ckpt(step):
 
 
 wandb_tracking.GROUP = "lutorch_ex"
+if WANDB_PROJECT: wandb_tracking.PROJECT = WANDB_PROJECT
 from wandb_tracking import Tracker
 cfg_log = dict(cfg); cfg_log["exp_name"] = os.environ.get("EXP_NAME") or f"lutorch_ex_abl47_{CART}_{RUN_TAG}"; cfg_log["lut_impl"] = f"lutorch_ex_{CART}"
 # Human-readable, accurate wandb notes per run. The champion config.json carries stale "_*_note" blobs
@@ -148,6 +157,8 @@ cfg_log = dict(cfg); cfg_log["exp_name"] = os.environ.get("EXP_NAME") or f"lutor
 # of what THIS run actually trains, so the notes are correct and task-id-free from creation.
 _DESC = {"fss_smooth": "FusedSoftSignSmooth cartridge (Gen-2 soft-sign, smooth blended read).",
          "conf_n1": "ConfidenceLUT with read_top_n=1 (learned-margin confidence score, single-cell read).",
+         "fconf_n1": "FusedConfidenceLUT with read_top_n=1 (generalised confidence score; fused kernels, same maths as ConfidenceLUT).",
+         "fconf_n2": "FusedConfidenceLUT with read_top_n=2 (generalised confidence score; fused kernels).",
          "conf_n2": "ConfidenceLUT with read_top_n=2 (learned-margin confidence score, two-cell tau-blended read).",
          "quant": "QuantisedConfidenceLUT read_top_n=2, p2_int8 (power-of-two int8 quant-aware read, straight-through STE).",
          "fmh": "FusedManifestoHard cartridge (hard argmax LUT read).",
@@ -156,10 +167,14 @@ _DESC = {"fss_smooth": "FusedSoftSignSmooth cartridge (Gen-2 soft-sign, smooth b
 for _k in [k for k in list(cfg_log) if k.endswith("_note")]:
     cfg_log.pop(_k, None)
 cfg_log["description"] = (f"{_DESC[CART]} Champion topology h8/tph64/nap8/d48 (6 blocks, ~68.2M params), "
-                          f"cell-TV lambda=10 and head-dropout 0.2, 48k-step cosine schedule, seed 1, "
-                          f"faithful small-std default init.")
+                          f"cell-TV lambda=10 and head-dropout 0.2, {N_STEPS}-step cosine schedule, seed 1, "
+                          f"faithful small-std default init."
+                          + (" No input projection: fan-out h_in=1,h_out=8,d_in=n_embd (every head reads the whole stream)." if NO_INPUT_PROJ else "")
+                          + (f" anchor_mode={ANCHOR_MODE}." if ANCHOR_MODE != "pairs" else ""))
+cfg_log.update(cart_class=type(carts[0]).__name__, no_input_proj=NO_INPUT_PROJ, anchor_mode=ANCHOR_MODE,
+               conf_score_kwargs={k: v for k, v in (conf_score_kwargs(cfg) if CART not in ("fss_smooth", "fmh", "fms", "fss_hard") else {}).items()})
 tracker = Tracker.start(cfg_log, OUT_DIR, grad_accum=grad_accum, total_params=total_params,
-                        extra_tags=["lutorch_ex", CART, f"tv:{TV_LAMBDA:g}", f"drop:{DROP:g}"])
+                        extra_tags=EXTRA_TAGS or ["lutorch_ex", CART, f"tv:{TV_LAMBDA:g}", f"drop:{DROP:g}"])
 csv_path = os.path.join(OUT_DIR, "metrics.csv")
 csv_f = open(csv_path, "a" if start_step else "w", newline=""); csv_w = csv.writer(csv_f)
 if not start_step:
@@ -182,6 +197,13 @@ for step in range(start_step + 1, N_STEPS + 1):
     torch.cuda.synchronize(); step_ms = (time.perf_counter() - t0) * 1e3
     ema = acc if ema is None else 0.99 * ema + 0.01 * acc
     tracker.train_step(step, acc, ema, s * LR)
+    if DIVERGE_AFTER and step > DIVERGE_AFTER and not (math.isfinite(acc) and acc <= 10.0):   # failure policy: stop, do not tune
+        why = f"diverged at step {step}: train loss {acc} (NaN/inf or > 10 after step {DIVERGE_AFTER}), tv={tv.item():.3e}"
+        print("[DIVERGED]", why, flush=True); csv_f.close()
+        summary = {"exp_name": cfg_log["exp_name"], "cart": CART, "status": "diverged", "reason": why, "step": step,
+                   "best_val_bpb": best, "total_params": total_params, "n_steps": N_STEPS}
+        json.dump(summary, open(os.path.join(OUT_DIR, "summary_failed.json"), "w"), indent=2)
+        tracker.finish(summary); sys.exit(42)
     if step % 20 == 0 or step == 1 or step <= 5:
         print(f"step {step:5d} loss={acc:.4f} ema={ema:.4f} tv={tv.item():.3e} lr={s*LR:.2e} step_ms={step_ms:.0f}")
     if step % EVAL_EVERY == 0 or step == N_STEPS:
@@ -189,13 +211,14 @@ for step in range(start_step + 1, N_STEPS + 1):
         best = min(best, bpb)
         print(f"[VAL] step {step}: bpb={bpb:.4f}")
         csv_w.writerow([step, f"{acc:.6f}", f"{bpb:.6f}", f"{tv.item():.6e}", f"{step_ms:.1f}"]); csv_f.flush()
-        tracker.eval_step(step, bpb, ema, {"lut_tv": float(tv.item())}, model)
+        tracker.eval_step(step, bpb, ema, {"lut_tv": float(tv.item()), "val/bpb": bpb}, model)
     if step % CKPT_EVERY == 0 or step == N_STEPS:
         save_ckpt(step)
 csv_f.close()
 peak = torch.cuda.max_memory_allocated() / 1e9
 summary = {"exp_name": cfg_log["exp_name"], "cart": CART, "best_val_bpb": best,
            "total_params": total_params, "peak_gb": round(peak, 3),
-           "hours": round((time.time() - t_run) / 3600, 4), "n_steps": N_STEPS}
+           "hours": round((time.time() - t_run) / 3600, 4), "n_steps": N_STEPS,
+           "step": N_STEPS, "final_val_bpb": bpb, "status": "ok"}
 json.dump(summary, open(os.path.join(OUT_DIR, "summary.json"), "w"), indent=2)
 print("=== DONE ===", json.dumps(summary)); tracker.finish(summary)
