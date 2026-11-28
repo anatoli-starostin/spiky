@@ -156,3 +156,27 @@ def test_single_and_pairs_canonical_coverage(anchor_mode):
     y = m(x)
     assert y.shape == (8, 2, 5)
     torch.autograd.grad(y.sum(), x)  # runs, no error
+
+
+@pytest.mark.parametrize("read_top_n", [1, 2])
+def test_sum_abs_margins_score(read_top_n):
+    """score_mode='sum_abs_margins': s == Σ|u| exactly, no β/γ tensors, grads flow to the margins
+    (d s/d u = sign(u)); the default mode is unchanged."""
+    torch.manual_seed(0)
+    spec = LUTSpec(h_in=2, h_out=2, tph=3, nap=3, d_in=5, d_out=4)
+    m = ConfidenceLUT(spec, seed=1, weight_init_std=1.0, read_top_n=read_top_n, score_mode="sum_abs_margins")
+    names = {n for n, _ in m.named_parameters()} | {n for n, _ in m.named_buffers()}
+    assert not any(n.startswith("confidence_log_") for n in names)
+    u = torch.randn(4, 2, 3, 3, dtype=torch.float64, requires_grad=True)
+    s = m._score(u)
+    assert torch.equal(s, u.abs().sum(dim=-1))
+    s.sum().backward()
+    assert torch.equal(u.grad, u.detach().sign())
+    # end-to-end: input gradients flow, weights get gradients, no score params exist
+    m.train(); x = torch.randn(6, 2, 5, requires_grad=True)
+    m(x).pow(2).sum().backward()
+    assert x.grad is not None and x.grad.abs().sum() > 0 and m.weights.grad is not None
+    d = ConfidenceLUT(spec, seed=1, weight_init_std=1.0, read_top_n=read_top_n)
+    assert hasattr(d, "confidence_log_beta") and d.score_mode == "learned_margin"
+    with pytest.raises(ValueError, match="score_mode"):
+        ConfidenceLUT(spec, seed=1, weight_init_std=1.0, score_mode="nope")

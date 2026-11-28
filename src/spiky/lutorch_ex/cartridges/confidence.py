@@ -53,6 +53,9 @@ class ConfidenceLUT(ManifestoLUT):
         read_tau_init: initial τ for read_top_n=2 (champion 0.5).
         read_tau_learnable: whether τ is a learned nn.Parameter (default True) or a frozen buffer.
         learnable_score: whether β, γ are learned nn.Parameters (default True) or frozen buffers.
+        score_mode: ``"learned_margin"`` (default, unchanged) -> s = (Σ|u|)·exp(γ·Σ logσ(β|u|));
+            ``"sum_abs_margins"`` -> s = Σ_j|u_j| (no β, γ: the confidence_log_beta/gamma tensors are
+            not created, so the model has no score parameters).
     """
 
     # Compile the TRAIN forward too (not just eval): the score/blend read-out folds into a handful
@@ -71,9 +74,13 @@ class ConfidenceLUT(ManifestoLUT):
         read_tau_init: float = 0.5,
         read_tau_learnable: bool = True,
         learnable_score: bool = True,
+        score_mode: str = "learned_margin",
         **kw,
     ):
         super().__init__(spec, **kw)
+        if score_mode not in ("learned_margin", "sum_abs_margins"):
+            raise ValueError(f"score_mode must be 'learned_margin' or 'sum_abs_margins', got {score_mode!r}")
+        self.score_mode = score_mode
         if read_top_n not in (1, 2):
             raise ValueError(f"read_top_n must be 1 or 2, got {read_top_n}")
         if not (beta_init > 0 and gamma_init > 0 and read_tau_init > 0):
@@ -85,7 +92,9 @@ class ConfidenceLUT(ManifestoLUT):
 
         # Learned margin-score temperatures, log-parametrised so β, γ stay positive.
         lb, lg = math.log(float(beta_init)), math.log(float(gamma_init))
-        if learnable_score:
+        if score_mode == "sum_abs_margins":
+            pass  # plain Σ|u|: no β/γ tensors at all
+        elif learnable_score:
             self.confidence_log_beta = nn.Parameter(torch.tensor(lb))
             self.confidence_log_gamma = nn.Parameter(torch.tensor(lg))
         else:
@@ -106,6 +115,8 @@ class ConfidenceLUT(ManifestoLUT):
         """Confidence score ``s_t = (Σ_j|u_j|)·exp(γ·Σ_j logσ(β|u_j|))`` from margins ``u``
         ``[B, G, tph, nap]`` -> ``[B, G, tph]``. Taken in the margins' dtype."""
         m = u.abs()
+        if self.score_mode == "sum_abs_margins":
+            return m.sum(dim=-1)
         beta = self.confidence_log_beta.to(m.dtype).exp()
         gamma = self.confidence_log_gamma.to(m.dtype).exp()
         return m.sum(dim=-1) * torch.exp(gamma * F.logsigmoid(beta * m).sum(dim=-1))

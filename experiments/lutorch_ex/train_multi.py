@@ -67,7 +67,8 @@ def make_cart(seed):
         return ConfidenceLUT(spec, read_top_n=(1 if CART == "conf_n1" else 2),
                              beta_init=cfg["lut_learned_margin_beta_init"],
                              gamma_init=cfg["lut_learned_margin_gamma_init"], read_tau_init=cfg["lut_read_tau"],
-                             read_tau_learnable=bool(cfg["lut_read_tau_learnable"]), **base)
+                             read_tau_learnable=bool(cfg["lut_read_tau_learnable"]),
+                             score_mode=cfg.get("lut_conf_score", "learned_margin"), **base)
     if CART == "quant":
         return QuantisedConfidenceLUT(spec, quant_mode="p2_int8", read_top_n=2,
                              beta_init=cfg["lut_learned_margin_beta_init"],
