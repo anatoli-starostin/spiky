@@ -32,7 +32,7 @@ __global__ __launch_bounds__(SCALAR_TB) void p2_scalar_kernel(
     const float* __restrict__ Dm, float* __restrict__ PSW, uint8_t* __restrict__ CELLS, int8_t* __restrict__ KQ, int64_t BT,
     int nap, int lo, int hi, int Q, const float* __restrict__ TAU, const float* __restrict__ G, const float* __restrict__ BETA,
     const float* __restrict__ GAMMA) {
-  const float tau = *TAU, g = *G, beta = *BETA, gamma = *GAMMA;
+  const float tau = *TAU, g = *G, beta = P2_GT != p2::GT_NONE ? *BETA : 0.f, gamma = P2_GT != p2::GT_NONE ? *GAMMA : 0.f;
   const int64_t bt = (int64_t)blockIdx.x * SCALAR_TB + threadIdx.x;  // one table (token, head, table) per thread
   if (bt >= BT) return;
   const p2::TableScalars r = p2::table_scalars(Dm + bt * nap, nap, tau, g, beta, gamma, lo, hi, Q);
@@ -257,7 +257,7 @@ __global__ void quant_fwd_kernel(Params p, float* __restrict__ out) {
     sc[i] = ldexpf(1.0f, e);
     si[i] = ldexpf(1.0f, -e);
   }
-  const float beta = expf(*p.log_beta), gamma = expf(*p.log_gamma);
+  const float beta = P2_GT != p2::GT_NONE ? expf(*p.log_beta) : 0.f, gamma = P2_GT != p2::GT_NONE ? expf(*p.log_gamma) : 0.f;
   const float tau = N == 2 ? expf(*p.log_tau) : 1.f;        // no blend at N = 1: tau is never read
   const int stripe = tid / nchunk, chunk = tid % nchunk;
 
@@ -453,7 +453,7 @@ __global__ void quant_bwd_kernel(Params p, const float* __restrict__ go, const i
     sc[i] = ldexpf(1.0f, e);
     si[i] = ldexpf(1.0f, -e);
   }
-  const float beta = expf(*p.log_beta), gamma = expf(*p.log_gamma);
+  const float beta = P2_GT != p2::GT_NONE ? expf(*p.log_beta) : 0.f, gamma = P2_GT != p2::GT_NONE ? expf(*p.log_gamma) : 0.f;
   const float tau = N == 2 ? expf(*p.log_tau) : 1.f;        // no blend at N = 1: tau is never read
   const int stripe = tid / nchunk, chunk = tid % nchunk;
   const int* off = zoff + (size_t)g * (p.d_in + 1);
@@ -523,47 +523,85 @@ __global__ void quant_bwd_kernel(Params p, const float* __restrict__ go, const i
         r1 = r1 + rp1[c * p.tph + t];
         if constexpr (N == 2) r2 = r2 + rp2[c * p.tph + t];
       }
+      // the score's terms from the margins: M = (sum_j m(u_j)) / D, Ls = the gate's sum of logsigmoid(beta |u_j|) over its
+      // probes, sig_m = sum of |u_j| sigmoid(-beta |u_j|) over the same, the least confident probe (blend)
+      constexpr int MF = P2_MF, NM = P2_NM, GT = P2_GT;
       float M = 0.f, Ls = 0.f, mstar = 0.f, sig_m = 0.f;
-      int jstar = 0;
-#pragma unroll
-      for (int j = 0; j < NAP_MAX; ++j)
-        if (j < nap) {
-          const float m = fabsf(us[t * nap + j]);
-          M = M + m;
-          const float x = beta * m;
-          Ls = Ls + (fminf(0.f, x) - log1pf(expf(-fabsf(x))));
-          sig_m = sig_m + m / (1.f + expf(x));               // m sigmoid(-beta m)
-          if constexpr (N == 2)
-            if (j == 0 || m < mstar) { mstar = m; jstar = j; } // first argmin, as torch.min
-        }
-      const float E = expf(gamma * Ls);
-      const float s = M * E;
-      const float k = p.dmask ? p.dmask[row * p.tph + t] : 1.f;
-      float g_s, g_mv = 0.f;
-      if constexpr (N == 2) {
-        const float x = 2.0f * mstar / tau;
-        const float sp = 1.f / (1.f + expf(-x)), sn = 1.f / (1.f + expf(x));
-        const float G1 = r1 * k * (b1[t] / fmaxf(s * sp, 1e-30f));
-        const float G2 = r2 * k * (b2[t] / fmaxf(s * sn, 1e-30f));
-        g_s = G1 * sp + G2 * sn;
-        const float g_x = s * (G1 - G2) * sp * sn;
-        g_ltau += -g_x * x;
-        g_mv = g_x * 2.0f / tau;
-      } else {
-        g_s = r1 * k * (b1[t] / fmaxf(s, 1e-30f));           // the one cell: e = s, no blend
-      }
-      const float g_ls = g_s * s * gamma;
-      g_lbeta += g_ls * beta * sig_m;
-      g_lgamma += g_ls * Ls;
+      int jstar = 0, kcnt = 0;
 #pragma unroll
       for (int j = 0; j < NAP_MAX; ++j)
         if (j < nap) {
           const float u = us[t * nap + j];
           const float m = fabsf(u);
-          float gm = g_s * E + g_ls * beta / (1.f + expf(beta * m));
+          const float mp = p2::margin_fn<MF>(u, m);
+          M = M + mp;
+          kcnt += (mp > 0.f);
+          if constexpr (GT != p2::GT_NONE) {
+            if (GT == p2::GT_ALL || mp > 0.f) {
+              const float x = beta * m;
+              Ls = Ls + (fminf(0.f, x) - log1pf(expf(-fabsf(x))));
+              sig_m = sig_m + m / (1.f + expf(x));           // m sigmoid(-beta m)
+            }
+          }
           if constexpr (N == 2)
-            if (j == jstar) gm += g_mv;
-          gd[t * nap + j] = gm * float((u > 0.f) - (u < 0.f));   // d|u|/du = sign(u), 0 at 0
+            if (j == 0 || m < mstar) { mstar = m; jstar = j; } // first argmin, as torch.min
+        }
+      float invD = 1.f;
+      if constexpr (NM != p2::NM_NONE) {
+        const float D = NM == p2::NM_POPCOUNT ? (float)(kcnt > 1 ? kcnt : 1) : (float)nap;   // an integer count: no gradient
+        M = M / D;
+        invD = 1.f / D;
+      }
+      float E = 1.f;
+      if constexpr (GT != p2::GT_NONE) E = expf(gamma * Ls);
+      const float s = M * E;
+      const float k = p.dmask ? p.dmask[row * p.tph + t] : 1.f;
+      // An empty score (s == 0: relu / relu2 with no positive probe) has no gradient anywhere: it is a skipped table whose
+      // straight-through ratio b / max(s, 1e-30) would otherwise multiply a zero derivative (and could overflow to inf).
+      const bool live = s > 0.f;
+      float g_s, g_mv = 0.f;
+      if constexpr (N == 2) {
+        const float x = 2.0f * mstar / tau;
+        const float sp = 1.f / (1.f + expf(-x)), sn = 1.f / (1.f + expf(x));
+        const float G1 = live ? r1 * k * (b1[t] / fmaxf(s * sp, 1e-30f)) : 0.f;
+        const float G2 = live ? r2 * k * (b2[t] / fmaxf(s * sn, 1e-30f)) : 0.f;
+        g_s = G1 * sp + G2 * sn;
+        const float g_x = s * (G1 - G2) * sp * sn;
+        g_ltau += -g_x * x;
+        g_mv = g_x * 2.0f / tau;
+      } else {
+        g_s = live ? r1 * k * (b1[t] / fmaxf(s, 1e-30f)) : 0.f;   // the one cell: e = s, no blend
+      }
+      float g_ls = 0.f;
+      if constexpr (GT != p2::GT_NONE) {
+        g_ls = g_s * s * gamma;
+        g_lbeta += g_ls * beta * sig_m;
+        g_lgamma += g_ls * Ls;
+      }
+      float gA = g_s;                                          // d s / d m_j before the factor m'(u_j), without the gate
+      if constexpr (GT != p2::GT_NONE) gA *= E;
+      if constexpr (NM != p2::NM_NONE) gA *= invD;
+#pragma unroll
+      for (int j = 0; j < NAP_MAX; ++j)
+        if (j < nap) {
+          const float u = us[t * nap + j];
+          const float m = fabsf(u);
+          const float sgn = float((u > 0.f) - (u < 0.f));      // d|u|/du, 0 at 0
+          float gate = 0.f;
+          if constexpr (GT == p2::GT_ALL) gate = g_ls * beta / (1.f + expf(beta * m));
+          else if constexpr (GT == p2::GT_POS) gate = p2::margin_fn<MF>(u, m) > 0.f ? g_ls * beta / (1.f + expf(beta * m)) : 0.f;
+          if constexpr (MF == p2::MF_ABS) {                    // m'(u) = sgn(u): the original expression
+            float gm = gA + gate;
+            if constexpr (N == 2)
+              if (j == jstar) gm += g_mv;
+            gd[t * nap + j] = gm * sgn;
+          } else {
+            float gm = gate;
+            if constexpr (N == 2)
+              if (j == jstar) gm += g_mv;
+            const float mprime = MF == p2::MF_RELU ? (u > 0.f ? 1.f : 0.f) : 2.f * fmaxf(u, 0.f);
+            gd[t * nap + j] = gA * mprime + gm * sgn;
+          }
         }
     }
     __syncthreads();
@@ -577,8 +615,11 @@ __global__ void quant_bwd_kernel(Params p, const float* __restrict__ go, const i
     }
     __syncthreads();
   }
-  const float s0 = qf_block_sum(g_lbeta, red);
-  const float s1 = qf_block_sum(g_lgamma, red);
+  float s0 = 0.f, s1 = 0.f;                                  // no gate: no beta / gamma gradients, no reductions
+  if constexpr (P2_GT != p2::GT_NONE) {
+    s0 = qf_block_sum(g_lbeta, red);
+    s1 = qf_block_sum(g_lgamma, red);
+  }
   const float s2 = qf_block_sum(g_ltau, red);
   if (tid == 0) {
     gscal[static_cast<int64_t>(blockIdx.x) * 3 + 0] = s0;
@@ -673,7 +714,7 @@ __global__ void deploy_fwd_kernel(Params p, float* __restrict__ out) {
     sa[i] = p.anc_a[(size_t)g * an + i];
     if (!single) sb[i] = p.anc_b[(size_t)g * an + i];
   }
-  const float beta = expf(*p.log_beta), gamma = expf(*p.log_gamma);
+  const float beta = P2_GT != p2::GT_NONE ? expf(*p.log_beta) : 0.f, gamma = P2_GT != p2::GT_NONE ? expf(*p.log_gamma) : 0.f;
   const float tau = N == 2 ? expf(*p.log_tau) : 1.f;
   const int stripe = tid / nchunk, chunk = tid % nchunk;
 
@@ -774,8 +815,8 @@ torch::Tensor table_exponents(const torch::Tensor& W, int64_t G, double shift) {
 
 namespace {
 qf::Params read_params(const torch::Tensor& z, const torch::Tensor& anc_a, const torch::Tensor& anc_b, const torch::Tensor& W,
-                       const torch::Tensor& E, const c10::optional<torch::Tensor>& dmask, const torch::Tensor& log_beta,
-                       const torch::Tensor& log_gamma, const c10::optional<torch::Tensor>& log_tau, int64_t n, int64_t lo,
+                       const torch::Tensor& E, const c10::optional<torch::Tensor>& dmask, const c10::optional<torch::Tensor>& log_beta,
+                       const c10::optional<torch::Tensor>& log_gamma, const c10::optional<torch::Tensor>& log_tau, int64_t n, int64_t lo,
                        int64_t hi, int64_t Q, double qlo, double qhi) {
   TORCH_CHECK(z.is_cuda() && z.scalar_type() == torch::kFloat32 && z.is_contiguous() && z.dim() == 3,
               "z: contiguous fp32 CUDA [B, G, d_in]");
@@ -805,13 +846,16 @@ qf::Params read_params(const torch::Tensor& z, const torch::Tensor& anc_a, const
                 dmask->numel() == (int64_t)p.B * p.G * p.tph, "dmask: contiguous fp32 [B, G, tph]");
   p.dmask = dmask.has_value() ? dmask->data_ptr<float>() : nullptr;
   TORCH_CHECK(n == 1 || log_tau.has_value(), "the n = 2 read needs log_tau");
+  TORCH_CHECK(P2_GT == p2::GT_NONE || (log_beta.has_value() && log_gamma.has_value()),
+              "log_beta / log_gamma are required by a build with the sigmoid gate");
   for (const auto* t : {&log_beta, &log_gamma})
-    TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kFloat32 && t->numel() == 1, "log scalars: one-element fp32 CUDA");
+    TORCH_CHECK(!t->has_value() || (t->value().is_cuda() && t->value().scalar_type() == torch::kFloat32 && t->value().numel() == 1),
+                "log scalars: one-element fp32 CUDA");
   if (log_tau.has_value())
     TORCH_CHECK(log_tau->is_cuda() && log_tau->scalar_type() == torch::kFloat32 && log_tau->numel() == 1,
                 "log_tau: one-element fp32 CUDA");
-  p.log_beta = log_beta.data_ptr<float>();
-  p.log_gamma = log_gamma.data_ptr<float>();
+  p.log_beta = log_beta.has_value() ? log_beta->data_ptr<float>() : nullptr;
+  p.log_gamma = log_gamma.has_value() ? log_gamma->data_ptr<float>() : nullptr;
   p.log_tau = (n == 2 && log_tau.has_value()) ? log_tau->data_ptr<float>() : nullptr;   // read only by N = 2
   return p;
 }
@@ -821,8 +865,8 @@ qf::Params read_params(const torch::Tensor& z, const torch::Tensor& anc_a, const
 // table's packed integers, int32 [B, G, tph], when save_tables (the backward will run), else an empty tensor.
 std::vector<torch::Tensor> quant_fwd(const torch::Tensor& z, const torch::Tensor& anc_a, const torch::Tensor& anc_b,
                                      const torch::Tensor& W, const torch::Tensor& E,
-                                     const c10::optional<torch::Tensor>& dmask, const torch::Tensor& log_beta,
-                                     const torch::Tensor& log_gamma, const c10::optional<torch::Tensor>& log_tau,
+                                     const c10::optional<torch::Tensor>& dmask, const c10::optional<torch::Tensor>& log_beta,
+                                     const c10::optional<torch::Tensor>& log_gamma, const c10::optional<torch::Tensor>& log_tau,
                                      int64_t n, int64_t lo, int64_t hi, int64_t Q, double qlo, double qhi,
                                      bool save_tables) {
   const c10::cuda::CUDAGuard guard(z.device());
@@ -862,8 +906,8 @@ std::vector<torch::Tensor> quant_fwd(const torch::Tensor& z, const torch::Tensor
 std::vector<torch::Tensor> quant_bwd(const torch::Tensor& go, const torch::Tensor& z, const torch::Tensor& anc_a,
                                      const torch::Tensor& anc_b, const torch::Tensor& zoff, const torch::Tensor& zent,
                                      const torch::Tensor& tabs, const torch::Tensor& W, const torch::Tensor& E,
-                                     const c10::optional<torch::Tensor>& dmask, const torch::Tensor& log_beta,
-                                     const torch::Tensor& log_gamma, const c10::optional<torch::Tensor>& log_tau,
+                                     const c10::optional<torch::Tensor>& dmask, const c10::optional<torch::Tensor>& log_beta,
+                                     const c10::optional<torch::Tensor>& log_gamma, const c10::optional<torch::Tensor>& log_tau,
                                      int64_t n, int64_t lo, int64_t hi, int64_t Q, double qlo, double qhi) {
   const c10::cuda::CUDAGuard guard(z.device());
   qf::Params p = read_params(z, anc_a, anc_b, W, E, dmask, log_beta, log_gamma, log_tau, n, lo, hi, Q, qlo, qhi);
@@ -906,7 +950,7 @@ std::vector<torch::Tensor> quant_bwd(const torch::Tensor& go, const torch::Tenso
 // anchors); P int8 [G * tph * 2^nap, d_out]; n = 1 or 2 (the export's read_top_n). Returns the raw accumulator,
 // float32.
 torch::Tensor deploy_fwd(const torch::Tensor& z, const torch::Tensor& anc_a, const c10::optional<torch::Tensor>& anc_b,
-                         const torch::Tensor& P, const torch::Tensor& log_beta, const torch::Tensor& log_gamma,
+                         const torch::Tensor& P, const c10::optional<torch::Tensor>& log_beta, const c10::optional<torch::Tensor>& log_gamma,
                          const c10::optional<torch::Tensor>& log_tau, int64_t n, int64_t lo, int64_t hi,
                          int64_t Q) {
   TORCH_CHECK(z.is_cuda() && z.scalar_type() == torch::kFloat32 && z.is_contiguous() && z.dim() == 3,
@@ -932,13 +976,16 @@ torch::Tensor deploy_fwd(const torch::Tensor& z, const torch::Tensor& anc_a, con
   TORCH_CHECK(anc_a.size(0) == p.G, "anchor groups != z groups");
   TORCH_CHECK(P.size(0) == ((int64_t)p.G * p.tph << p.nap), "P rows != G * tph * 2**nap");
   TORCH_CHECK(n == 1 || log_tau.has_value(), "the n = 2 read needs log_tau");
+  TORCH_CHECK(P2_GT == p2::GT_NONE || (log_beta.has_value() && log_gamma.has_value()),
+              "log_beta / log_gamma are required by a build with the sigmoid gate");
   for (const auto* t : {&log_beta, &log_gamma})
-    TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kFloat32 && t->numel() == 1, "log scalars: one-element fp32 CUDA");
+    TORCH_CHECK(!t->has_value() || (t->value().is_cuda() && t->value().scalar_type() == torch::kFloat32 && t->value().numel() == 1),
+                "log scalars: one-element fp32 CUDA");
   if (log_tau.has_value())
     TORCH_CHECK(log_tau->is_cuda() && log_tau->scalar_type() == torch::kFloat32 && log_tau->numel() == 1,
                 "log_tau: one-element fp32 CUDA");
-  p.log_beta = log_beta.data_ptr<float>();
-  p.log_gamma = log_gamma.data_ptr<float>();
+  p.log_beta = log_beta.has_value() ? log_beta->data_ptr<float>() : nullptr;
+  p.log_gamma = log_gamma.has_value() ? log_gamma->data_ptr<float>() : nullptr;
   p.log_tau = log_tau.has_value() ? log_tau->data_ptr<float>() : nullptr;   // read only by the n = 2 kernel
   auto out = torch::empty({p.B, p.G, p.d_out}, z.options());
   if (p.B == 0) return out;
@@ -968,6 +1015,9 @@ torch::Tensor deploy_fwd(const torch::Tensor& z, const torch::Tensor& anc_a, con
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.attr("margin_fn") = P2_MF;          // the score options this build was compiled for (checked by the Python side)
+  m.attr("margin_norm") = P2_NM;
+  m.attr("score_gate") = P2_GT;
   m.def("scalars", &p2_scalars, "p2::table_scalars for every table: forward of the lutorch_ex::p2_scalars op");
   m.def("table_exponents", &table_exponents, "per-(group, channel) fake-quant exponents e of the table");
   m.def("quant_fwd", &quant_fwd, "FusedQuantisedConfidenceLUT's fused forward (read_top_n 1 or 2): addressing, p2 integers, fake-quant read");

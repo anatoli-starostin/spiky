@@ -137,13 +137,27 @@ Confidence (`ConfidenceLUT`, `FusedConfidenceLUT`, `QuantisedConfidenceLUT`, `Fu
 | argument | default | meaning |
 | --- | --- | --- |
 | `read_top_n` | required | `1` = one scored cell per table, `2` = a scored two-cell blend; omitting it raises `TypeError` |
-| `beta_init`, `gamma_init` | `2.0`, `1.0` | initial `β`, `γ` of the confidence score (must be `> 0`) |
+| `margin_fn` | `"abs"` | the margin function `m` applied to the signed probe value `u`: `"abs"`, `"relu"`, `"relu2"`, `"silu"`, `"gelu"` (exact erf); the quantised classes take `abs`, `relu`, `relu2` only (`ValueError` for `silu` / `gelu`) |
+| `margin_norm` | `"none"` | the normalisation `D` of the margin sum: `"none"` (1), `"popcount"` (`max(#{m(u_j) > 0}, 1)`), `"nap"` |
+| `score_gate` | `"sigmoid"` | `"sigmoid"`: `G = exp(γ Σ log σ(β\|u_j\|))`; `"none"`: `G = 1`, no `β`, `γ` exist (and `beta_init`, `gamma_init`, `learnable_score`, `gate_bits` raise `ValueError`) |
+| `gate_bits` | `"all"` | `score_gate="sigmoid"` only: `"all"` probes enter the gate, or only the `"positive"` ones (`m(u_j) > 0`) |
+| `score_mode` | `None` | deprecated alias of the earlier flag: `"learned_margin"` = `score_gate="sigmoid"`, `"sum_abs_margins"` = `score_gate="none"` |
+| `beta_init`, `gamma_init` | `2.0`, `1.0` | initial `β`, `γ` of the confidence score (must be `> 0`); sigmoid gate only |
 | `read_tau_init` | `0.5` | initial blend temperature `τ`; `read_top_n=2` only (raises `ValueError` at `read_top_n=1`) |
-| `learnable_score` | `True` | `False` freezes `β`, `γ` as buffers |
+| `learnable_score` | `True` | `False` freezes `β`, `γ` as buffers; sigmoid gate only |
 | `read_tau_learnable` | `True` | `False` freezes `τ` as a buffer; `read_top_n=2` only (raises at `read_top_n=1`) |
 | `knobs` | `None` | `FusedConfidenceLUT` only: a `CudaKnobs` launch configuration (from `spiky.lutorch_ex.cartridges._cuda_ext`) |
 | `quant_mode` | `"p2_int8"` | quantised classes only: the quantisation preset (`"p2_int8"` is the only one; report §6) |
 | `quant_overrides` | `None` | quantised classes only: may set `Q` (in `[0, 3]`), `L` (in `[1, 8]`) and `kmax`; the window `[kmax − L + 1, kmax]` must stay inside `[-3, 4]` |
+
+The confidence score of one table is `s = A · G` with `A = (Σ_j m(u_j)) / D` and the gate `G` (`u_j = z[a_j] − z[b_j]`, or
+`z[a_j]` with single anchors); the defaults, `m = |u|`, `D = 1`, sigmoid gate over all probes, are the original
+`s = (Σ_j |u_j|) · Π_j σ(β|u_j|)^γ`, bitwise for the reference class and the same kernels for the fused ones. With
+`nap = 1`, single anchors, `margin_fn="relu"`, `score_gate="none"` and `read_top_n=1` a table is one ReLU hidden unit
+(`relu(z[a]) · W[1]`; `W[0]` is never used). The options are stored as attributes, shown in `repr`, written into the
+`export_deployment` metadata and checked by `load_deployment`; a checkpoint from before the options loads unchanged.
+In the fused classes they are compile-time template parameters of the kernels: one extension is built per option
+combination, the first time it is used (the default one is the extension that always existed).
 
 ### The wrapper: `ProjectionMHL`
 

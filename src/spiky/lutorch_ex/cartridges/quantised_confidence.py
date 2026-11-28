@@ -7,6 +7,13 @@ straight-through estimator, so the forward value is the quantised read while gra
 float master weights, β, γ (and τ for n=2) through the exact float surrogate. It is the
 int8-deployable form of ConfidenceLUT, at read_top_n = 1 or 2.
 
+The score options of :class:`~spiky.lutorch_ex.cartridges.confidence_base.ConfidenceBase` (``margin_fn`` in {abs, relu,
+relu2}, ``margin_norm``, ``score_gate``, ``gate_bits``) reach the read through the log domain: ``k' = round(log2 S + (γ·ls)/ln2
+- c_q)`` with ``S = Σ_j m(u_j) / D`` and ``ls`` the gate's logsigmoid sum (dropped without the gate, over the probes with
+``m > 0`` for ``gate_bits="positive"``). An empty score (``S == 0``: relu / relu2 with no positive probe) is a skipped table,
+decided explicitly (no log2(0), no -inf / NaN in the forward or the backward). ``silu`` / ``gelu`` raise ValueError: a power of
+two has no sign for their negative scores. The deployment export records the four options and the loader checks them.
+
 The quantisation math lives in :mod:`._pow2`, so this cartridge is a thin wiring layer over it:
 
   s_t      = (Σ_j|u_j|)·exp(γ·Σ_j logσ(β|u_j|))             # the ConfidenceLUT score (g dropped)
@@ -68,7 +75,14 @@ class QuantisedScaffold:
             raise ValueError(f"{type(self).__name__} requires a quant_mode (e.g. 'p2_int8')")
 
     def _betagamma(self, dtype):
+        """(beta, gamma) in ``dtype``; (None, None) without the sigmoid gate (no such tensors exist)."""
+        if self.score_gate != "sigmoid":
+            return None, None
         return (self.confidence_log_beta.to(dtype).exp(), self.confidence_log_gamma.to(dtype).exp())
+
+    def _opts(self):
+        """The score options as the torch quantised read takes them (``_pow2.ScoreOpts``)."""
+        return _pow2.ScoreOpts(self.margin_fn, self.margin_norm, self.score_gate, self.gate_bits)
 
     def _fake_quant_tables(self):
         """Fake-quant cell tables (STE): value W_hat·2^e, gradient identity to the float master.
@@ -113,19 +127,19 @@ class QuantisedScaffold:
         z, u, c, j_star, u_abs_star, c_alt = self._addresses(x)
         beta, gamma = self._betagamma(u.dtype)
         g0 = torch.zeros((), dtype=u.dtype, device=u.device)
-        m = u.abs(); mv = u_abs_star.unsqueeze(-1)
+        m = u.abs(); mv = u_abs_star.unsqueeze(-1); opts = self._opts()
         e = _pow2.head_chan_exponents(self.weights.reshape(G * tph, K, d_out), G, cfg["bits"], cfg["offset"])
         Wint = _pow2.quantise_tables(self.weights.reshape(G * tph, K, d_out), e, cfg["bits"])
         packed = _pow2.pack_tables(Wint, cfg["bits"]).reshape(G * tph * K, d_out)
         gc = _global_cells(c, G, tph, K)
         if self.read_top_n == 2:
             tau = self.log_read_tau.to(u.dtype).exp()
-            q, k, skip, drop = _pow2.blend_exponents(m, mv, tau, g0, beta, gamma, cfg)
+            q, k, skip, drop = _pow2.blend_exponents(m, mv, tau, g0, beta, gamma, cfg, opts, u)
             gca = _global_cells(c_alt, G, tph, K)
             flat_idx = torch.stack([gc, gca], dim=-1).reshape(B, G, tph, 2)     # [N=B, H=G, T=tph, 2]
             acc = _pow2.int_blend_read(packed, cfg["bits"], d_out, flat_idx, q, k, skip, drop)  # int32 [B,G,d_out]
         else:
-            k, skip = _pow2.single_exponent(m, g0, beta, gamma, cfg)
+            k, skip = _pow2.single_exponent(m, g0, beta, gamma, cfg, opts, u)
             acc = _pow2.int_single_read(packed, cfg["bits"], d_out, gc.reshape(B, G, tph, 1), k, skip)
         scale = torch.pow(2.0, e.to(x.dtype) - _pow2.FIXED_POINT_SHIFT)       # [G, d_out], per-(group,channel)
         grp_out = acc.to(x.dtype) * scale.unsqueeze(0)
@@ -159,11 +173,12 @@ class QuantisedScaffold:
         decompress_scale = torch.pow(2.0, e.float() - _pow2.FIXED_POINT_SHIFT).reshape(-1).contiguous()
         tensors = {
             "packed": packed,
-            "confidence_log_beta": self.confidence_log_beta.detach().clone(),
-            "confidence_log_gamma": self.confidence_log_gamma.detach().clone(),
             "anchor_a": self.anchor_a.clone(),
             "powers": self.powers.clone(), "in_head": self.in_head.clone(), "out_head": self.out_head.clone(),
         }
+        if self.score_gate == "sigmoid":                 # the gate's temperatures (without the gate there are none)
+            tensors["confidence_log_beta"] = self.confidence_log_beta.detach().clone()
+            tensors["confidence_log_gamma"] = self.confidence_log_gamma.detach().clone()
         if self.read_top_n == 2:                         # the blend temperature (n = 1 reads one cell, no blend)
             tensors["log_read_tau"] = self.log_read_tau.detach().clone()
         if self.anchor_b is not None:                    # single-anchor mode has no partner coordinate
@@ -176,6 +191,9 @@ class QuantisedScaffold:
                 "cartridge": "QuantisedConfidenceLUT", "quant_mode": "p2_int8",
                 "quant_cfg": {k: int(v) for k, v in cfg.items() if isinstance(v, (int, bool))},
                 "read_top_n": int(self.read_top_n),
+                # the score options: checked by DeployedQuantisedConfidenceLUT (and so by load_deployment)
+                "margin_fn": self.margin_fn, "margin_norm": self.margin_norm, "score_gate": self.score_gate,
+                "gate_bits": self.gate_bits,
                 "spec": {"h_in": self.spec.h_in, "h_out": self.spec.h_out, "tph": self.spec.tph,
                          "nap": self.spec.nap, "d_in": self.spec.d_in, "d_out": self.spec.d_out,
                          "anchor_mode": self.spec.anchor_mode},
@@ -222,7 +240,8 @@ class QuantisedConfidenceLUT(QuantisedScaffold, ConfidenceLUT):
         """Single-cell (n=1) STE weight: value 2^k' (0 if skipped), gradient the exact score s."""
         b = torch.pow(2.0, k1).to(s.dtype)
         val = torch.where(skip, torch.zeros_like(b), b)
-        st = s * (b / s.detach().clamp_min(1e-30))
+        sd = s.detach()                      # an empty score (s == 0) has ratio 0, not b / 1e-30 (see _pow2.ste_blend_weights)
+        st = s * torch.where(sd > 0, b / sd.clamp_min(1e-30), torch.zeros_like(b))
         return val + (st - st.detach())
 
     def _quant_grp_out(self, u, c, c_alt, u_abs_star, frozen_coef=None):
@@ -240,6 +259,7 @@ class QuantisedConfidenceLUT(QuantisedScaffold, ConfidenceLUT):
         g0 = torch.zeros((), dtype=u.dtype, device=u.device)       # g dropped (== 0)
         W2 = self._fake_quant_tables()
         m = u.abs()
+        opts = self._opts()
         mv = u_abs_star.unsqueeze(-1)                              # [B, G, tph, 1]
         dmask = self._table_dropout_mask(B, u.device, u.dtype)    # [B,G,tph] keep-mask or None
         if self.read_top_n == 2:
@@ -247,8 +267,8 @@ class QuantisedConfidenceLUT(QuantisedScaffold, ConfidenceLUT):
             if frozen_coef is None:
                 # Straight-through per-cell blend weights from the torch definition (blend_exponents +
                 # ste_cell_weights -- the `val + (st - st.detach())` STE), train and eval alike.
-                q, k, skip, drop = _pow2.blend_exponents(m, mv, tau, g0, beta, gamma, cfg)
-                psw2 = _pow2.ste_cell_weights(u, tau, g0, beta, gamma, q, k, skip, drop)
+                q, k, skip, drop = _pow2.blend_exponents(m, mv, tau, g0, beta, gamma, cfg, opts, u)
+                psw2 = _pow2.ste_cell_weights(u, tau, g0, beta, gamma, q, k, skip, drop, opts)
             else:
                 s = self._score(u)
                 x2 = 2.0 * mv / tau
@@ -259,11 +279,14 @@ class QuantisedConfidenceLUT(QuantisedScaffold, ConfidenceLUT):
             return self._blend_read(psw2, c, c_alt, W2)
         # read_top_n == 1: single scored cell, score rounded to a power of two (STE). One logsigmoid pass is shared
         # between the linear score s and its log2 (k'), instead of computing the score twice.
-        msum = m.sum(dim=-1)
-        lse = F.logsigmoid(beta * m).sum(dim=-1)
-        s = msum * torch.exp(gamma * lse)                          # == self._score(u)
+        if _pow2._is_default(opts):
+            msum = m.sum(dim=-1)
+            lse = F.logsigmoid(beta * m).sum(dim=-1)
+            s = msum * torch.exp(gamma * lse)                      # == self._score(u)
+        else:
+            s = self._score(u)
         if frozen_coef is None:
-            k1, skip = _pow2.single_exponent(m, g0, beta, gamma, cfg)   # the deployed kernel's integers and order
+            k1, skip = _pow2.single_exponent(m, g0, beta, gamma, cfg, opts, u)   # the deployed kernel's integers and order
             psw = self._ste_score_weight(s, k1, skip).reshape(B * G, tph).to(W2.dtype)
         else:
             psw = (s * frozen_coef).reshape(B * G, tph).to(W2.dtype)            # smooth, frozen ratio
@@ -298,15 +321,15 @@ class QuantisedConfidenceLUT(QuantisedScaffold, ConfidenceLUT):
         beta, gamma = self._betagamma(u.dtype)
         g0 = torch.zeros((), dtype=u.dtype, device=u.device)
         s = self._score(u)
-        m = u.abs(); mv = u_abs_star.unsqueeze(-1)
+        m = u.abs(); mv = u_abs_star.unsqueeze(-1); opts = self._opts()
         if self.read_top_n == 2:
             tau = self.log_read_tau.to(u.dtype).exp()
-            q, k, skip, drop = _pow2.blend_exponents(m, mv, tau, g0, beta, gamma, cfg)
+            q, k, skip, drop = _pow2.blend_exponents(m, mv, tau, g0, beta, gamma, cfg, opts, u)
             x2 = 2.0 * mv / tau
             ex = s.unsqueeze(-1) * torch.cat([torch.sigmoid(x2), torch.sigmoid(-x2)], dim=-1)
             b = torch.pow(2.0, torch.stack([k, k - q], dim=-1)).to(ex.dtype)
             return (b / ex.clamp_min(1e-30)).detach()
-        k1 = torch.clamp(_pow2.round_half_up(_pow2.log2_score(m, g0, beta, gamma)), cfg["lo"], cfg["hi"])
+        k1 = torch.clamp(_pow2.round_half_up(_pow2.log2_score(m, g0, beta, gamma, opts, u)), cfg["lo"], cfg["hi"])
         return (torch.pow(2.0, k1).to(s.dtype) / s.clamp_min(1e-30)).detach()
 
     def _forward_surrogate(self, x: torch.Tensor, frozen_coef) -> torch.Tensor:

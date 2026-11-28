@@ -4,6 +4,7 @@ is bench_snapshot's own (``measure``: L2 flushed before each timed iteration, CU
 time from the profiler), so the numbers compare with its records.
 
     python -m spiky.lutorch_ex.benchmarks.bench_confidence_options --geometry train --n 1 --out o.json --md o.md
+    python -m spiky.lutorch_ex.benchmarks.bench_confidence_options --cls quantised --geometry train --n 2 ...
 
 Geometries: ``train`` = h = 8, d_in = d_out = 48 (384 input features), tph = 64, nap = 8, single anchors, B = 32768
 vectors (``train8k``: B = 8192); ``mlp`` = one head, d_in = d_out = tph = 384, nap = 1, single anchors (a table = one
@@ -30,9 +31,10 @@ GEOMETRIES = {
 }
 
 
-def combos():
+def combos(cls="fused"):
     gates = (("sigmoid", "all"), ("sigmoid", "positive"), ("none", None))
-    for mf, nm, (sg, gb) in itertools.product(("abs", "relu", "relu2", "silu", "gelu"), ("none", "popcount", "nap"), gates):
+    fns = ("abs", "relu", "relu2", "silu", "gelu") if cls == "fused" else ("abs", "relu", "relu2")   # p2_int8: no signed m
+    for mf, nm, (sg, gb) in itertools.product(fns, ("none", "popcount", "nap"), gates):
         yield dict(margin_fn=mf, margin_norm=nm, score_gate=sg, **({"gate_bits": gb} if gb else {}))
 
 
@@ -40,6 +42,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--geometry", choices=list(GEOMETRIES), default="train")
     ap.add_argument("--n", type=int, choices=(1, 2), default=1)
+    ap.add_argument("--cls", choices=("fused", "quantised"), default="fused",
+                    help="FusedConfidenceLUT or FusedQuantisedConfidenceLUT (pairs anchors only: its geometry here is pairs)")
     ap.add_argument("--dtype", default="float32")
     ap.add_argument("--warmup", type=int, default=8)
     ap.add_argument("--repeats", type=int, default=40)
@@ -47,13 +51,16 @@ def main():
     ap.add_argument("--md", default="options.md")
     args = ap.parse_args()
     sk, B = GEOMETRIES[args.geometry]
+    if args.cls == "quantised":
+        sk = dict(sk, anchor_mode="pairs", nap=min(sk["nap"], 8))
     spec = LUTSpec(**sk)
+    Cls = lx.FusedConfidenceLUT if args.cls == "fused" else lx.FusedQuantisedConfidenceLUT
     dtype = getattr(torch, args.dtype)
     rows = []
-    for kw in combos():
+    for kw in combos(args.cls):
         extra = {"read_tau_init": 0.5} if args.n == 2 else {}
-        name = f"FusedConfidenceLUT n={args.n} " + " ".join(f"{k}={v}" for k, v in kw.items())
-        r = measure(name, lambda s, kw=kw, extra=extra: lx.FusedConfidenceLUT(s, seed=1, read_top_n=args.n, **kw, **extra),
+        name = f"{Cls.__name__} n={args.n} " + " ".join(f"{k}={v}" for k, v in kw.items())
+        r = measure(name, lambda s, kw=kw, extra=extra: Cls(s, seed=1, read_top_n=args.n, **kw, **extra),
                     spec, B, dtype, args.warmup, args.repeats)
         r.update(options=kw, geometry=args.geometry)
         rows.append(r)
@@ -62,7 +69,7 @@ def main():
               open(args.out, "w"), indent=1)
     base = rows[0]["train_total"]["median_ms"]
     with open(args.md, "w") as f:
-        f.write(f"geometry {args.geometry} {sk} B={B}, n={args.n}, {args.dtype}; train total = forward + backward, ms "
+        f.write(f"{Cls.__name__} geometry {args.geometry} {sk} B={B}, n={args.n}, {args.dtype}; train total = forward + backward, ms "
                 f"(median of {args.repeats}); first row = the default score\n\n")
         f.write("| margin_fn | margin_norm | score_gate | gate_bits | eval fwd ms | train fwd ms | train bwd ms | train total ms | "
                 "GPU ms | vs default |\n|---|---|---|---|---|---|---|---|---|---|\n")

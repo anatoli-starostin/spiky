@@ -48,6 +48,33 @@ VALIDATED_ARCHES = ((12, 0), (9, 0))
 EXT = Extension("lutorch_ex_pow2_int8_read", ["pow2_int8_read.cu"], extra_cuda_cflags=["--fmad=false"],
                 validated_arches=VALIDATED_ARCHES)
 REFERENCE = "QuantisedConfidenceLUT"
+
+# The score options (margin_fn in {abs, relu, relu2}, margin_norm, score_gate / gate_bits) are compile-time parameters of the
+# kernels (P2_MF / P2_NM / P2_GT, csrc/pow2_scalars.cuh): one extension build per option triple, from the same source with
+# -DP2_MF / -DP2_NM / -DP2_GT. The default triple is EXT itself (the module that always existed); any other is JIT-built the
+# first time a cartridge with those options runs. See _fused_confidence_cuda for the same scheme in the float family.
+_MARGIN_FNS = ("abs", "relu", "relu2")
+_MARGIN_NORMS = ("none", "popcount", "nap")
+_GATES = {("none", None): 0, ("sigmoid", "all"): 1, ("sigmoid", "positive"): 2}
+_EXTS: dict = {}
+
+
+def option_codes(module) -> tuple:
+    """``(MF, NM, GT)`` enum codes of a cartridge's score options (the kernels' compile-time parameters)."""
+    return (_MARGIN_FNS.index(module.margin_fn), _MARGIN_NORMS.index(module.margin_norm),
+            _GATES[(module.score_gate, module.gate_bits)])
+
+
+def ext_for(codes: tuple) -> Extension:
+    """The extension holding the kernels for the option triple ``codes`` (``EXT`` for the default score)."""
+    if codes == (0, 0, 1):
+        return EXT
+    if codes not in _EXTS:
+        mf, nm, gt = codes
+        _EXTS[codes] = Extension(f"lutorch_ex_pow2_int8_read_{mf}{nm}{gt}", ["pow2_int8_read.cu"],
+                                 extra_cuda_cflags=["--fmad=false", f"-DP2_MF={mf}", f"-DP2_NM={nm}", f"-DP2_GT={gt}"],
+                                 validated_arches=VALIDATED_ARCHES)
+    return _EXTS[codes]
 #: The quantised family's fused CUDA kernels (quant_fwd / quant_bwd, deploy_fwd) take float32 input and a float32 table
 #: and write float32 output only.
 _FUSED_DTYPES = (torch.float32,)
@@ -80,6 +107,9 @@ def require_cuda(module, x: torch.Tensor) -> None:
         raise RuntimeError(not_covered(type(module).__name__, problems, None if lowp else REFERENCE))
     if not ensure_registered():
         _fallback.raise_unavailable(type(module).__name__, EXT.name)
+    ext = ext_for(option_codes(module))
+    if ext is not EXT and ext.get() is None:
+        _fallback.raise_unavailable(type(module).__name__, ext.name)
 
 
 def require_deploy_cuda(module, x: torch.Tensor):
@@ -97,9 +127,10 @@ def require_deploy_cuda(module, x: torch.Tensor):
     problems += [p for p in (row_problem(module.spec.d_out, *row_threads(module.spec.d_out, (8, 4, 2, 1))),) if p]
     if problems:
         raise RuntimeError(not_covered(type(module).__name__, problems, None))
-    ext = EXT.get()
+    extension = ext_for(option_codes(module))
+    ext = extension.get()
     if ext is None:
-        _fallback.raise_unavailable(type(module).__name__, EXT.name)
+        _fallback.raise_unavailable(type(module).__name__, extension.name)
     return ext
 
 
@@ -178,9 +209,11 @@ class FusedQuantRead(torch.autograd.Function):
     ratios b / e (clamped k', also for skipped and dropped cells)."""
 
     @staticmethod
-    def forward(ctx, z, weights, log_beta, log_gamma, log_tau, anc_a16, anc_b16, zoff, zent, dmask, cfg, n, grad_mode):
-        # n = read_top_n, the kernels' template parameter N (log_tau is None at n = 1: no blend, no tau)
-        ext = EXT.get()
+    def forward(ctx, z, weights, log_beta, log_gamma, log_tau, anc_a16, anc_b16, zoff, zent, dmask, cfg, n, grad_mode,
+                codes=(0, 0, 1)):
+        # n = read_top_n, the kernels' template parameter N (log_tau is None at n = 1: no blend, no tau); log_beta /
+        # log_gamma are None without the sigmoid gate; codes = the score options (option_codes)
+        ext = ext_for(codes).get()
         W2 = weights.reshape(-1, weights.shape[-1])
         E = ext.table_exponents(W2, weights.shape[0], float(cfg["bits"] - 1 - cfg["offset"]))
         qlo, qhi = -(1 << (cfg["bits"] - 1)), (1 << (cfg["bits"] - 1)) - 1
@@ -191,16 +224,17 @@ class FusedQuantRead(torch.autograd.Function):
         out, tabs = ext.quant_fwd(z, anc_a16, anc_b16, *args, save)
         ctx.save_for_backward(z, weights, E, log_beta, log_gamma, log_tau, anc_a16, anc_b16, zoff, zent, dmask, tabs)
         ctx.cfg = (n, cfg["lo"], cfg["hi"], cfg["Q"], float(qlo), float(qhi))
+        ctx.codes = codes
         return out
 
     @staticmethod
     def backward(ctx, go):
         z, weights, E, log_beta, log_gamma, log_tau, anc_a16, anc_b16, zoff, zent, dmask, tabs = ctx.saved_tensors
         W2 = weights.reshape(-1, weights.shape[-1])
-        gz, gW, gscal = EXT.get().quant_bwd(go.contiguous(), z, anc_a16, anc_b16, zoff, zent, tabs, W2, E, dmask,
+        gz, gW, gscal = ext_for(ctx.codes).get().quant_bwd(go.contiguous(), z, anc_a16, anc_b16, zoff, zent, tabs, W2, E, dmask,
                                          log_beta, log_gamma, log_tau, *ctx.cfg)
         gs = gscal.sum(0)                      # over CTAs (a fixed-shape reduction: deterministic)
         need = ctx.needs_input_grad
         return (gz if need[0] else None, gW.view_as(weights) if need[1] else None,
                 gs[0].view_as(log_beta) if need[2] else None, gs[1].view_as(log_gamma) if need[3] else None,
-                gs[2].view_as(log_tau) if need[4] else None, None, None, None, None, None, None, None, None)
+                gs[2].view_as(log_tau) if need[4] else None, None, None, None, None, None, None, None, None, None)

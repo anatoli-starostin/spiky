@@ -17,10 +17,76 @@ each table adding (W_hat[c1] << (k'+6)) + (W_hat[c2] << (k'+6-q)); int8 only.
 from __future__ import annotations
 
 import math
-from typing import Dict, Optional
+from typing import Dict, NamedTuple, Optional
 
 import torch
 import torch.nn.functional as F
+
+# The generalised confidence score (ConfidenceBase's options) as the quantised read sees it. The score enters the read
+# through the log domain: k' = round(log2 S + (g + gamma ls)/ln2 - c_q) with S = (sum_j m(u_j)) / D and ls the gate's
+# logsigmoid sum. Without the gate the log term is dropped; with gate_bits = positive it runs over the probes with m > 0;
+# an EMPTY score (S == 0, relu / relu2 with no positive probe) is a skipped table, decided explicitly (log2(0) is never
+# taken). m is abs, relu or relu2 (silu / gelu are negative below zero and a power of two has no sign).
+class ScoreOpts(NamedTuple):
+    margin_fn: str = "abs"
+    margin_norm: str = "none"
+    score_gate: str = "sigmoid"
+    gate_bits: Optional[str] = "all"
+
+
+DEFAULT_OPTS = ScoreOpts()
+QUANT_MARGIN_FNS = ("abs", "relu", "relu2")
+
+
+def _is_default(opts) -> bool:
+    return opts is None or tuple(opts) == tuple(DEFAULT_OPTS)
+
+
+def margin_values(u: torch.Tensor, fn: str) -> torch.Tensor:
+    """m(u) for the margin functions the quantised read accepts (signed u in, same shape out)."""
+    if fn == "abs":
+        return u.abs()
+    r = torch.clamp_min(u, 0.0)
+    if fn == "relu":
+        return r
+    if fn == "relu2":
+        return r * r
+    raise ValueError(f"margin_fn {fn!r} is not supported by the quantised read (one of {QUANT_MARGIN_FNS})")
+
+
+def _score_sums(m: torch.Tensor, u: Optional[torch.Tensor], beta, opts):
+    """``(S, ls)`` [...] in the kernel's operation order (left folds, true float32 divisions): S = (sum_j m(u_j)) / D and ls
+    = the gate's sum of logsigmoid(beta |u_j|) over its probes (None without the gate). ``m`` = |u|; ``u`` the signed
+    margins (not needed for abs). Default options: the original S = fold(|u|), ls = fold(logsigmoid(beta |u|))."""
+    if _is_default(opts):
+        return _left_fold(m), _left_fold(F.logsigmoid(beta * m))
+    mu = m if opts.margin_fn == "abs" else margin_values(u, opts.margin_fn)
+    S = _left_fold(mu)
+    if opts.margin_norm == "popcount":
+        S = torch.div(S, (mu > 0).sum(dim=-1).clamp_min(1).to(S.dtype))
+    elif opts.margin_norm == "nap":
+        S = torch.div(S, torch.full_like(S, float(mu.shape[-1])))
+    ls = None
+    if opts.score_gate == "sigmoid":
+        t = F.logsigmoid(beta * m)
+        if opts.gate_bits == "positive":
+            t = torch.where(mu > 0, t, torch.zeros_like(t))
+        ls = _left_fold(t)
+    return S, ls
+
+
+def _k_raw(S, ls, g, gamma, ln2, cq, lo):
+    """floor(log2 S + (g + gamma ls)/ln2 - c_q + 1/2) (the terms that exist), or lo - 1 (below the window: skipped) for an
+    empty score S <= 0, whose log is never taken."""
+    pos = S > 0
+    t = torch.log2(torch.where(pos, S, torch.ones_like(S)))
+    if ls is not None:
+        t = t + torch.div(g + gamma * ls, ln2)
+    if cq is not None:
+        t = t - cq
+    kr = torch.floor(t + 0.5)
+    return torch.where(pos, kr, torch.full_like(kr, lo - 1.0))
+
 
 LN2 = math.log(2.0)
 J = 64                      # bound on q
@@ -69,10 +135,15 @@ def round_half_up(x: torch.Tensor) -> torch.Tensor:
     return torch.floor(x + 0.5)
 
 
-def log2_score(m: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, gamma: torch.Tensor) -> torch.Tensor:
+def log2_score(m: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, gamma: torch.Tensor, opts=None,
+               u: Optional[torch.Tensor] = None) -> torch.Tensor:
     """log2 s of the learned_margin score s = (sum_i u_i) exp(g + gamma sum_i logsigmoid(beta u_i)), log domain.
-    m = |d| [..., NAP] -> [...]. -inf where all margins are 0 (such a table is skipped)."""
-    return torch.log2(m.sum(dim=-1)) + (g + gamma * F.logsigmoid(beta * m).sum(dim=-1)) / LN2
+    m = |d| [..., NAP] -> [...]. -inf where all margins are 0 (such a table is skipped). With ``opts`` (ScoreOpts) the
+    generalised score, ``u`` the signed margins."""
+    if _is_default(opts):
+        return torch.log2(m.sum(dim=-1)) + (g + gamma * F.logsigmoid(beta * m).sum(dim=-1)) / LN2
+    s = score_from_margins(m, g, beta, gamma, opts, u)
+    return torch.log2(s)
 
 
 def c_q(q: torch.Tensor) -> torch.Tensor:
@@ -90,7 +161,7 @@ def _left_fold(t: torch.Tensor) -> torch.Tensor:
 
 @torch.no_grad()
 def blend_exponents(m: torch.Tensor, mv: torch.Tensor, tau: torch.Tensor, g: torch.Tensor, beta: torch.Tensor,
-                    gamma: torch.Tensor, cfg: dict):
+                    gamma: torch.Tensor, cfg: dict, opts=None, u: Optional[torch.Tensor] = None):
     """The note's per-table integers. m [..., NAP], mv [..., 1]. Returns float tensors of integers q, k [...] (k already
     clamped into the window [lo, hi]) and bool tensors skip (k' below the window), drop (second cell not read).
 
@@ -109,9 +180,8 @@ def blend_exponents(m: torch.Tensor, mv: torch.Tensor, tau: torch.Tensor, g: tor
     ln2 = torch.full((), LN2, dtype=m.dtype, device=m.device)
     two = torch.full((), 2.0, dtype=m.dtype, device=m.device)
     q = torch.clamp(torch.floor(mv.squeeze(-1) * torch.div(two, tau * ln2) + 0.5), 0, J)      # kernel: 2/(tau ln2)
-    S = _left_fold(m)
-    ls = _left_fold(F.logsigmoid(beta * m))                         # min(0, x) - log1p(exp(-|x|)), as in the kernel
-    kr = torch.floor(torch.log2(S) + torch.div(g + gamma * ls, ln2) - c_q(q) + 0.5)
+    S, ls = _score_sums(m, u, beta, opts)                           # logsigmoid: min(0, x) - log1p(exp(-|x|)), as in the kernel
+    kr = _k_raw(S, ls, g, gamma, ln2, c_q(q), cfg["lo"])
     skip = kr < cfg["lo"]
     k = torch.clamp(kr, cfg["lo"], cfg["hi"])
     drop = q > cfg["Q"]
@@ -119,15 +189,15 @@ def blend_exponents(m: torch.Tensor, mv: torch.Tensor, tau: torch.Tensor, g: tor
 
 
 @torch.no_grad()
-def single_exponent(m: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, gamma: torch.Tensor, cfg: dict):
+def single_exponent(m: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, gamma: torch.Tensor, cfg: dict, opts=None,
+                    u: Optional[torch.Tensor] = None):
     """The read_top_n = 1 integers: k' = round(log2 s) = floor(log2 S + (g + gamma ls)/ln2 + 1/2) (no blend, so no c_q),
     clamped into [lo, hi]; skip = k' below the window. m [..., NAP] -> float k, bool skip [...]. Written in the kernel's
     operation order (csrc/pow2_scalars.cuh, p2::single_scalars), as blend_exponents is for n = 2: the nap terms of S and
     of the logsigmoid sum left-folded, the division by ln2 a true float32 tensor division."""
     ln2 = torch.full((), LN2, dtype=m.dtype, device=m.device)
-    S = _left_fold(m)
-    ls = _left_fold(F.logsigmoid(beta * m))
-    kr = torch.floor(torch.log2(S) + torch.div(g + gamma * ls, ln2) + 0.5)
+    S, ls = _score_sums(m, u, beta, opts)
+    kr = _k_raw(S, ls, g, gamma, ln2, None, cfg["lo"])
     return torch.clamp(kr, cfg["lo"], cfg["hi"]), kr < cfg["lo"]
 
 
@@ -141,25 +211,44 @@ def ste_blend_weights(score: torch.Tensor, mv: torch.Tensor, tau: torch.Tensor, 
     b = torch.pow(2.0, torch.stack([k, k - q], dim=-1)).to(e.dtype)                      # clamped values
     keep = torch.stack([~skip, ~(skip | drop)], dim=-1)
     val = torch.where(keep, b, torch.zeros_like(b))
-    s = e * (b / e.detach().clamp_min(1e-30))
+    ed = e.detach()
+    # An empty cell weight (e == 0: relu / relu2 with no positive probe) has ratio 0, not b / 1e-30: its derivative is zero
+    # anyway, and a huge ratio times a huge upstream gradient could overflow to inf and give inf * 0 = NaN.
+    s = e * torch.where(ed > 0, b / ed.clamp_min(1e-30), torch.zeros_like(b))
     return val + (s - s.detach())
 
 
-def score_from_margins(m: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, gamma: torch.Tensor) -> torch.Tensor:
+def score_from_margins(m: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, gamma: torch.Tensor, opts=None,
+                       u: Optional[torch.Tensor] = None) -> torch.Tensor:
     """learned_margin score s = (sum_i m_i) exp(g + gamma sum_i logsigmoid(beta m_i)), m = |d| [..., NAP] -> [...].
     ConfidenceLUT._score plus an additive log-gain g (always 0 in lutorch_ex), with beta = exp(log_beta),
-    gamma = exp(log_gamma) given."""
-    return m.sum(dim=-1) * torch.exp(g + gamma * F.logsigmoid(beta * m).sum(dim=-1))
+    gamma = exp(log_gamma) given. With ``opts`` (ScoreOpts) the generalised score s = A G of ConfidenceLUT._score
+    (``u`` the signed margins; beta / gamma are None without the gate)."""
+    if _is_default(opts):
+        return m.sum(dim=-1) * torch.exp(g + gamma * F.logsigmoid(beta * m).sum(dim=-1))
+    mu = m if opts.margin_fn == "abs" else margin_values(u, opts.margin_fn)
+    A = mu.sum(dim=-1)
+    if opts.margin_norm == "popcount":
+        A = A / (mu > 0).sum(dim=-1).clamp_min(1).to(A.dtype)
+    elif opts.margin_norm == "nap":
+        A = A / mu.shape[-1]
+    if opts.score_gate == "sigmoid":
+        ls = F.logsigmoid(beta * m)
+        if opts.gate_bits == "positive":
+            ls = ls * (mu > 0)
+        A = A * torch.exp(g + gamma * ls.sum(dim=-1))
+    return A
 
 
 def ste_cell_weights(d: torch.Tensor, tau: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, gamma: torch.Tensor,
-                     q: torch.Tensor, k: torch.Tensor, skip: torch.Tensor, drop: torch.Tensor) -> torch.Tensor:
+                     q: torch.Tensor, k: torch.Tensor, skip: torch.Tensor, drop: torch.Tensor,
+                     opts=None) -> torch.Tensor:
     """The straight-through per-cell weights [..., 2] for given integers: value (2^k', 2^(k'-q)) or 0, gradient through
     s v, s (1 - v) times the ratios. THE torch expression: the reference read uses it, and the fused op's backward
     recomputes it with the op's integers held fixed."""
     m = d.abs()
     mv = m.min(dim=-1, keepdim=True).values
-    return ste_blend_weights(score_from_margins(m, g, beta, gamma), mv, tau, q, k, skip, drop)
+    return ste_blend_weights(score_from_margins(m, g, beta, gamma, opts, d), mv, tau, q, k, skip, drop)
 
 
 @torch.no_grad()

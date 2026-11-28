@@ -58,9 +58,11 @@ class FusedQuantisedConfidenceLUT(QuantisedScaffold, ConfidenceBase):
     def _forward_impl(self, x: torch.Tensor) -> torch.Tensor:
         z = (x if self.spec.h_in == self.spec.n_groups else x[:, self.in_head, :]).contiguous()
         dmask = self._table_dropout_mask(x.shape[0], x.device, x.dtype)
+        gate = self.score_gate == "sigmoid"            # no beta / gamma without the gate
         grp_out = _fused_quantised_cuda.FusedQuantRead.apply(
-            z, self.weights, self.confidence_log_beta.float(), self.confidence_log_gamma.float(),
+            z, self.weights, self.confidence_log_beta.float() if gate else None,
+            self.confidence_log_gamma.float() if gate else None,
             self.log_read_tau.float() if self.read_top_n == 2 else None, self._anc_a16, self._anc_b16, self._zoff,
             self._zent, None if dmask is None else dmask.contiguous(), self._quant, self.read_top_n,
-            torch.is_grad_enabled())
+            torch.is_grad_enabled(), _fused_quantised_cuda.option_codes(self))
         return self._route(grp_out, x)

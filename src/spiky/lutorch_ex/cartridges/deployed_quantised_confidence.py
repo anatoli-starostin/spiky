@@ -55,12 +55,17 @@ class DeployedQuantisedConfidenceLUT(QuantisedConfidenceLUT):
             raise ValueError(f"this export has cmp_eps={meta['cmp_eps']}; the address threshold was removed (bits are "
                              "u > 0), so it cannot be loaded faithfully")
         self._quant = _pow2.resolve_quant_config(meta.get("quant_mode", "p2_int8"))
+        # The score options the export was made with (exports written before the options existed are the default score).
+        # Checked here, so load_deployment refuses an export it cannot run faithfully.
+        self._init_score_from_meta(meta, tensors)
         self.table_dropout_rate = 0.0
         self._compiled_train = None
         dev = torch.device(device) if device is not None else None
         # int8 [n_tables, K, d_out]
         self.register_buffer("packed", tensors["packed"].to(dev) if dev else tensors["packed"])
-        names = ["anchor_a", "powers", "in_head", "out_head", "confidence_log_beta", "confidence_log_gamma"]
+        names = ["anchor_a", "powers", "in_head", "out_head"]
+        if self.score_gate == "sigmoid":
+            names += ["confidence_log_beta", "confidence_log_gamma"]       # the gate's temperatures (none without it)
         if self.read_top_n == 2:
             names.append("log_read_tau")                 # the blend temperature (n = 1 has none)
         if self.single:
@@ -75,6 +80,26 @@ class DeployedQuantisedConfidenceLUT(QuantisedConfidenceLUT):
             self.register_buffer("_anc_a16", self.anchor_a.to(torch.int16).contiguous(), persistent=False)
             self.register_buffer("_anc_b16", None if self.single else self.anchor_b.to(torch.int16).contiguous(),
                                  persistent=False)
+
+    def _init_score_from_meta(self, meta: dict, tensors: dict) -> None:
+        from .confidence_base import GATE_BITS_VALUES, MARGIN_NORM_VALUES, SCORE_GATE_VALUES, _check_choice
+        margin_fn = meta.get("margin_fn", "abs")
+        margin_norm = meta.get("margin_norm", "none")
+        score_gate = meta.get("score_gate", "sigmoid")
+        gate_bits = meta.get("gate_bits", "all" if score_gate == "sigmoid" else None)
+        _check_choice("export meta margin_fn", margin_fn, self._QUANT_MARGIN_FNS)
+        _check_choice("export meta margin_norm", margin_norm, MARGIN_NORM_VALUES)
+        _check_choice("export meta score_gate", score_gate, SCORE_GATE_VALUES)
+        if score_gate == "sigmoid":
+            _check_choice("export meta gate_bits", gate_bits, GATE_BITS_VALUES)
+        elif gate_bits is not None:
+            raise ValueError(f"export meta: gate_bits={gate_bits!r} with score_gate='none' (it has no effect)")
+        has_gate_tensors = "confidence_log_beta" in tensors or "confidence_log_gamma" in tensors
+        if (score_gate == "sigmoid") != has_gate_tensors:
+            raise ValueError(f"export meta says score_gate={score_gate!r} but the payload "
+                             f"{'has' if has_gate_tensors else 'has no'} confidence_log_beta / confidence_log_gamma")
+        self.margin_fn, self.margin_norm = margin_fn, margin_norm
+        self.score_gate, self.gate_bits = score_gate, gate_bits
 
     def cell_tv(self) -> torch.Tensor:
         raise TypeError(f"{type(self).__name__} is inference-only: it holds int8 tables as buffers and no trainable "
@@ -102,8 +127,8 @@ class DeployedQuantisedConfidenceLUT(QuantisedConfidenceLUT):
         cfg = self._quant
         z = (x if self.spec.h_in == self.spec.n_groups else x[:, self.in_head, :]).contiguous()
         grp_out = ext.deploy_fwd(z, self._anc_a16, self._anc_b16, self.packed.reshape(-1, self.spec.d_out),
-                                 self.confidence_log_beta.float().reshape(1),
-                                 self.confidence_log_gamma.float().reshape(1),
+                                 self.confidence_log_beta.float().reshape(1) if self.score_gate == "sigmoid" else None,
+                                 self.confidence_log_gamma.float().reshape(1) if self.score_gate == "sigmoid" else None,
                                  self.log_read_tau.float().reshape(1) if self.read_top_n == 2 else None,
                                  self.read_top_n, cfg["lo"], cfg["hi"], cfg["Q"])
         return self._route(grp_out, x)   # RAW (units 2^-6); scale folded into decompress
@@ -118,15 +143,16 @@ class DeployedQuantisedConfidenceLUT(QuantisedConfidenceLUT):
         beta, gamma = self._betagamma(u.dtype)
         g0 = torch.zeros((), dtype=u.dtype, device=u.device)
         m = u.abs()
+        opts = self._opts()
         gc = _global_cells(c, G, tph, K)
         packed = self.packed.reshape(G * tph * K, d_out)
         if self.read_top_n == 2:
             tau = self.log_read_tau.to(u.dtype).exp()
-            q, k, skip, drop = _pow2.blend_exponents(m, u_abs_star.unsqueeze(-1), tau, g0, beta, gamma, cfg)
+            q, k, skip, drop = _pow2.blend_exponents(m, u_abs_star.unsqueeze(-1), tau, g0, beta, gamma, cfg, opts, u)
             gca = _global_cells(c_alt, G, tph, K)
             flat_idx = torch.stack([gc, gca], dim=-1).reshape(B, G, tph, 2)
             acc = _pow2.int_blend_read(packed, cfg["bits"], d_out, flat_idx, q, k, skip, drop)  # int32 [B,G,d_out]
         else:
-            k, skip = _pow2.single_exponent(m, g0, beta, gamma, cfg)
+            k, skip = _pow2.single_exponent(m, g0, beta, gamma, cfg, opts, u)
             acc = _pow2.int_single_read(packed, cfg["bits"], d_out, gc.reshape(B, G, tph, 1), k, skip)
         return self._route(acc.to(x.dtype), x)   # RAW (units 2^-6); scale folded into decompress
