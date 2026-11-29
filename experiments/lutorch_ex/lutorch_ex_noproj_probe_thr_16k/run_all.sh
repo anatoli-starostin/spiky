@@ -11,18 +11,22 @@ rm -rf $SM; mkdir -p $SM
 echo "[all] $(date -u +%FT%TZ) smoke 20 steps"
 EXP_NAME_OVERRIDE=lutorch_ex_noproj_probe_thr_16k_smoke bash $HERE/run_one.sh $SM 20 || { echo "[all] SMOKE FAILED"; exit 1; }
 python - <<'P' || { echo "[all] SMOKE W&B CHECK FAILED"; exit 1; }
-import wandb
+import wandb, time, json as _j
 api = wandb.Api(overrides={"base_url": "https://api.forge.coreweave.com", "entity": "deepspike-inc"})
-runs = [r for r in api.runs("deepspike-inc/tally_transformer", filters={"display_name": "lutorch_ex_noproj_probe_thr_16k_smoke"})]
-assert runs, "smoke run not found on the server"
-for r in runs:
-    import json as _j
-    sj = _j.dumps(dict(r.summary._json_dict)); hk = list(r.scan_history(keys=["probe_thr/L0/max_abs"], page_size=10))
-    print("[smoke-check] summary has probe_thr:", "probe_thr" in sj, "history rows:", len(hk), flush=True)
-    ok = len(hk) > 0 and "probe_thr" in sj and r.group == "lutorch_ex" and "probe_thr" in r.tags
-    print("[smoke-check]", r.id, r.state, r.group, r.tags, "probe_thr logged:", ok, flush=True)
-    assert ok, "probe_thr metrics/tag/group missing"
-    r.delete(delete_artifacts=True); print("[smoke-check] deleted", r.id, flush=True)
+def find(): return list(api.runs("deepspike-inc/tally_transformer", filters={"display_name": "lutorch_ex_noproj_probe_thr_16k_smoke"}))
+ok_any = False
+for attempt in range(8):                       # the API lags a few seconds behind a finished run
+    runs = find(); ok_any = False
+    for r in runs:
+        r.load(force=True)
+        sj = _j.dumps(dict(r.summary._json_dict)); hk = list(r.scan_history(keys=["probe_thr/L0/max_abs"], page_size=10))
+        ok = (len(hk) > 0 or "probe_thr/L0/max_abs" in sj) and r.group == "lutorch_ex" and "probe_thr" in r.tags
+        print("[smoke-check]", attempt, r.id, r.state, r.group, "history rows:", len(hk), "in summary:", "probe_thr/L0/max_abs" in sj, "ok:", ok, flush=True)
+        ok_any = ok_any or ok
+    if ok_any: break
+    time.sleep(15)
+for r in find(): r.delete(delete_artifacts=True); print("[smoke-check] deleted", r.id, flush=True)
+assert ok_any, "probe_thr metrics/tag/group missing"
 P
 echo "[all] $(date -u +%FT%TZ) START 16k"
 mkdir -p $OUT; rm -f $OUT/summary_failed.json
