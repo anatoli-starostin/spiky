@@ -3,8 +3,9 @@ import os, sys, csv, json, shutil, statistics
 OUT, RES = sys.argv[1], sys.argv[2]
 RUNS = [("relu_nogate","relu","none","none","-"),("relu_gate","relu","none","sigmoid","all"),("sum_abs_margins","abs","none","none","-"),
         ("relu_gate_positive","relu","none","sigmoid","positive"),("relu_popcount_gate","relu","popcount","sigmoid","all"),
-        ("relu2_gate","relu2","none","sigmoid","all"),("silu_gate","silu","none","sigmoid","all"),("gelu_gate","gelu","none","sigmoid","all")]
-BASE, STEPS = 1.1724, (2000, 4000, 8000, 12000, 16000)
+        ("relu2_gate","relu2","none","sigmoid","all"),("silu_gate","silu","none","sigmoid","all"),("gelu_gate","gelu","none","sigmoid","all"),
+        ("sq_margin_gate","square","none","sigmoid","all")]
+BASE, RG, STEPS = 1.1724, 1.1792, (2000, 4000, 8000, 12000, 16000)
 WB = "https://forge.coreweave.com/wandb/deepspike-inc/tally_transformer/runs/"
 S3 = "s3://deepspike-data/anatoly/tally_transformer/{}/ckpt/ckpt.pt"
 def rd(p):
@@ -28,9 +29,10 @@ for r, mf, mn, g, gb in RUNS:
     ms = [float(x["step_ms"]) for x in m.values()]
     msstr = f"{statistics.mean(ms):.0f}" if ms else "-"
     delta = f"{fin-BASE:+.4f}" if fin is not None else "-"
+    deltarg = f"{fin-RG:+.4f}" if fin is not None else "-"
     cells = [f"{cur[s]:.4f}" if s in cur else "-" for s in STEPS]
     s3 = S3.format(name) if os.path.exists(f"{d}/uploaded.txt") else "(not uploaded)"
-    rows.append(f"| {r} | {mf} | {mn} | {g} | {gb} | {cells[-1] if fin is not None else '-'} | " + " | ".join(cells[:-1]) + f" | {delta} | {msstr} | {status} |")
+    rows.append(f"| {r} | {mf} | {mn} | {g} | {gb} | {cells[-1] if fin is not None else '-'} | " + " | ".join(cells[:-1]) + f" | {delta} | {deltarg} | {msstr} | {status} |")
     notes.append(f"| [{name}]({WB}{name}) | `{s3}` |")
     if m or summ or fail:
         os.makedirs(f"{RES}/{name}", exist_ok=True)
@@ -52,9 +54,9 @@ The class is logged in the W&B config (`cart_class`, `cart`) of every run.
 Code: spiky branch `experiment/conf-score-noproj-16k` (the generalised score library `experiment/conf-score-generalized` @ 1b79b3b2 + the no-projection
 geometry + `experiments/lutorch_ex/lutorch_ex_conf_score_noproj_16k/`: configs, `run_one.sh`, `chain.sh`, `make_table.py`).
 
-| run | margin_fn | margin_norm | score_gate | gate_bits | final val bpb (16000) | 2000 | 4000 | 8000 | 12000 | delta vs {BASE} | ms/step | status |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| base (control, old score; not rerun) | abs | none | sigmoid | all | {BASE} | - | - | - | - | 0 | - | ok (reference) |
+| run | margin_fn | margin_norm | score_gate | gate_bits | final val bpb (16000) | 2000 | 4000 | 8000 | 12000 | delta vs {BASE} | delta vs relu_gate ({RG}) | ms/step | status |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| base (control, old score; not rerun) | abs | none | sigmoid | all | {BASE} | - | - | - | - | 0 | - | - | ok (reference) |
 """ + "\n".join(rows) + f"""
 
 Differences below about 0.004 bpb are inconclusive with one seed (seed 1 only). ms/step = mean of the per-step time logged at the eval steps (metrics.csv `step_ms`).
