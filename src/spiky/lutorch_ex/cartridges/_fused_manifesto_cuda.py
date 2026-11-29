@@ -23,7 +23,7 @@ import torch
 
 from . import _fallback
 from ._cuda_ext import (_MAX_CTA_THREADS, Extension, ManifestoCudaKnobs, _launch, _row_launch,  # noqa: F401
-                        device_problem, not_covered, row_problem)
+                        auto_threads, device_problem, manifesto_smem_bytes, not_covered, row_problem)
 from ._dtypes import _CUDA_INPUT_DTYPES, _CUDA_TABLE_DTYPES, unsupported_dtype
 
 MODE_HARD, MODE_SOFT = 0, 1
@@ -66,6 +66,15 @@ class _FusedManifesto(torch.autograd.Function):
         ext = EXT.get()
         W2 = weights.reshape(-1, weights.shape[-1])
         fwd_threads, bwd_threads, vec = _launch(knobs, W2.shape[1], weights.dtype)
+        if not (knobs.fwd_threads and knobs.bwd_threads):                # unset: sized from the geometry (auto_threads)
+            need = _row_launch(knobs, W2.shape[1], weights.dtype)[1]
+            geom = (W2.shape[1], anc_a.shape[1], nap, z.shape[2])
+            kw = dict(smem_fn=manifesto_smem_bytes, keep_warps=24, ss=temps is not None, soft=mode == MODE_SOFT,
+                      pairs=anc_b is not None)
+            if not knobs.fwd_threads:
+                fwd_threads = auto_threads(need, vec, *geom, bwd=False, **kw)
+            if not knobs.bwd_threads:
+                bwd_threads = auto_threads(need, vec, *geom, bwd=True, **kw)
         out = ext.manifesto_fwd(z, anc_a, anc_b, W2, mask, temps, nap, mode, fwd_threads, knobs.rows_per_cta,
                                 vec, out_bf16)
         ctx.save_for_backward(z, weights, temps, anc_a, anc_b, mask)

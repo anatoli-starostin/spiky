@@ -34,6 +34,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <type_traits>
 
@@ -584,7 +585,12 @@ std::vector<torch::Tensor> manifesto_bwd(torch::Tensor go, torch::Tensor z, torc
             } else {
                 auto k = ss ? manifesto_bwd_kernel_ss<kM, kV, T> : manifesto_bwd_kernel<kM, kV, T>;
                 if (L.total > 48 * 1024) C10_CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L.total));
-                k<<<(unsigned)grid, threads, L.total, stream>>>(p, go.data_ptr<float>(), gW.data_ptr<float>(),
+                // The rational backward's register use (table batching) can cap its CTA below 1024 threads: the lane
+                // groups do not depend on the CTA size, so a larger request is clamped to what the kernel can launch.
+                cudaFuncAttributes fa;
+                C10_CUDA_CHECK(cudaFuncGetAttributes(&fa, k));
+                const int bthreads = std::min<int>(threads, fa.maxThreadsPerBlock & ~31);
+                k<<<(unsigned)grid, bthreads, L.total, stream>>>(p, go.data_ptr<float>(), gW.data_ptr<float>(),
                                                                  zbf16 ? nullptr : gz.data_ptr<float>(),
                                                                  zbf16 ? reinterpret_cast<__nv_bfloat16*>(gz.data_ptr()) : nullptr,
                                                                  gtemps.data_ptr<float>(), vec_atomics);

@@ -307,3 +307,47 @@ def test_state_dict_unchanged_by_the_cuda_buffers(uncertainty_func):
     spec = _spec("small")
     assert set(HARD(spec, uncertainty_func=uncertainty_func).state_dict()) == set(lx.ManifestoHardLUT(spec, uncertainty_func=uncertainty_func).state_dict())
     assert set(SOFT(spec, uncertainty_func=uncertainty_func).state_dict()) == set(lx.ManifestoSoftLUT(spec, uncertainty_func=uncertainty_func).state_dict())
+
+
+# --- launch size from the geometry (auto threads) and the backward's lane-group layout ---------------------------------
+
+def test_auto_threads_grow_with_tph_and_keep_the_small_geometry():
+    """Unset thread counts are sized from the geometry (``auto_threads`` with the manifesto shared-memory model): the
+    small-tph defaults stay 64 (nap8/tph64 unchanged), a large tph gets more threads; explicit values are kept."""
+    from spiky.lutorch_ex.cartridges._cuda_ext import auto_threads
+    kw = dict(smem_fn=fmc.manifesto_smem_bytes, keep_warps=24, ss=False, soft=False, pairs=False)
+    small = auto_threads(32, 4, 48, 64, 8, 384, bwd=True, **kw)
+    mid = auto_threads(32, 4, 48, 256, 4, 384, bwd=True, **kw)
+    big = auto_threads(32, 4, 48, 1024, 4, 384, bwd=True, **kw)
+    assert small == 64 <= mid <= big and big > 64
+    assert ManifestoCudaKnobs().bwd_threads == 0 and ManifestoCudaKnobs().fwd_threads == 0       # 0 = auto
+    assert ManifestoCudaKnobs(fwd_threads=64, bwd_threads=96).bwd_threads == 96
+
+
+@pytest.mark.parametrize("uncertainty_func", UNCERTAINTY_FUNCS)
+@pytest.mark.parametrize("cls", [HARD, SOFT], ids=["hard", "soft"])
+@pytest.mark.parametrize("anchor_mode", ["pairs", "single"])
+def test_large_tph_default_launch_matches_the_reference(cls, anchor_mode, uncertainty_func):
+    """tph 512 / nap 4 with the default (auto) launch: more than 64 threads per CTA, many table groups per CTA row
+    (the training geometry class: no projection, h_in = 1, fan-out)."""
+    spec = LUTSpec(h_in=1, h_out=4, tph=512, nap=4, d_in=64, d_out=48, anchor_mode=anchor_mode)
+    x, go = _inputs(spec, 96)
+    got = _run(_make(cls, spec, 0.2, uncertainty_func=uncertainty_func), x, go)
+    want = _run(_make(REF[cls], spec, 0.2, uncertainty_func=uncertainty_func), x, go)
+    _check(got, want, 2e-5, f"{cls.__name__} tph512")
+
+
+@pytest.mark.parametrize("d_out", [4, 5, 20, 48, 200, 260])
+@pytest.mark.parametrize("threads", [64, 256, 1024])
+@pytest.mark.parametrize("uncertainty_func", UNCERTAINTY_FUNCS)
+@pytest.mark.parametrize("cls", [HARD, SOFT], ids=["hard", "soft"])
+def test_backward_lane_groups_cover_every_d_out(cls, uncertainty_func, threads, d_out):
+    """The backward gives each table row a power-of-two group of lanes (a lane may own several vector chunks, odd and
+    wide d_out included, a thread count that is not a multiple of the group's tables per CTA): same gradients as the
+    reference for every d_out and CTA size, a tph that is not a multiple of the tables in flight."""
+    spec = LUTSpec(h_in=2, h_out=2, tph=37, nap=4, d_in=24, d_out=d_out, anchor_mode="single")
+    x, go = _inputs(spec, 70)
+    knobs = ManifestoCudaKnobs(fwd_threads=threads, bwd_threads=threads, rows_per_cta=3)
+    got = _run(_make(cls, spec, 0.2, knobs=knobs, uncertainty_func=uncertainty_func), x, go)
+    want = _run(_make(REF[cls], spec, 0.2, uncertainty_func=uncertainty_func), x, go)
+    _check(got, want, 2e-5, f"{cls.__name__} d_out={d_out} threads={threads}")

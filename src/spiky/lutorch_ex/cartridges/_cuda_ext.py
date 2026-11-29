@@ -140,8 +140,17 @@ class KernelKnobs:
 
 @dataclass(kw_only=True)
 class ManifestoCudaKnobs(KernelKnobs):
-    """The FusedManifesto* 'cuda' kernels' knobs (env defaults ``LUTORCH_EX_MANI_CUDA_*``)."""
+    """The FusedManifesto* 'cuda' kernels' knobs (env defaults ``LUTORCH_EX_MANI_CUDA_*``).
+
+    ``fwd_threads`` / ``bwd_threads`` left unset (and not set in the environment) are chosen per launch by
+    :func:`auto_threads` from the cartridge's geometry (0 here means "auto"), as for :class:`CudaKnobs`."""
     ENV: ClassVar[str] = "MANI"
+
+    def __post_init__(self):
+        for f, env in (("fwd_threads", "FWD_THREADS"), ("bwd_threads", "BWD_THREADS")):
+            if getattr(self, f) is None and f"LUTORCH_EX_{self.ENV}_CUDA_{env}" not in os.environ:
+                setattr(self, f, 0)
+        super().__post_init__()
 
 
 @dataclass(kw_only=True)
@@ -179,19 +188,43 @@ def conf_smem_bytes(tph: int, nap: int, d_in: int, d_out: int, nstripe: int, bwd
     return _align16(o + 2 * tph * nap)                                  # sb
 
 
+def manifesto_smem_bytes(tph: int, nap: int, d_in: int, d_out: int, nstripe: int, bwd: bool, ss: bool = False,
+                         soft: bool = False, pairs: bool = False) -> int:
+    """Dynamic shared memory of one fused_manifesto.cu CTA (the host-side ``Smem`` struct, same layout)."""
+    o = _align16(4 * d_in)                                              # zs
+    o = _align16(o + (4 * d_out if bwd else 0))                         # gos
+    o = _align16(o + (4 * d_in if bwd else 0))                          # gzs
+    o = _align16(o + 4 * tph)                                           # w1
+    o = _align16(o + (4 * tph if soft else 0))                          # w2
+    o = _align16(o + 4 * tph)                                           # cs
+    o = _align16(o + 4 * tph)                                           # cas
+    o = _align16(o + (4 * tph if bwd else 0))                           # cf
+    o = _align16(o + (4 * tph if bwd else 0))                           # iab
+    o = _align16(o + (4 * tph if bwd and ss else 0))                    # t1
+    o = _align16(o + (4 * tph if bwd and ss else 0))                    # t2
+    o = _align16(o + (8 if bwd and ss else 0))                          # gt
+    o = _align16(o + (0 if bwd else 4 * nstripe * d_out))               # part
+    o = _align16(o + 2 * tph * nap)                                     # sa
+    return _align16(o + (2 * tph * nap if pairs else 0))                # sb
+
+
 #: Warps per SM the auto thread count aims for (50% of the 64 an H100 SM holds), and the CTA sizes it chooses from.
 _AUTO_TARGET_WARPS = 32
 _AUTO_THREADS = (64, 128, 256, 512)
 
 
-def auto_threads(need: int, vec: int, d_out: int, tph: int, nap: int, d_in: int, bwd: bool) -> int:
+def auto_threads(need: int, vec: int, d_out: int, tph: int, nap: int, d_in: int, bwd: bool, *,
+                 smem_fn=None, keep_warps: int = _AUTO_TARGET_WARPS, **smem_kw) -> int:
     """Threads per CTA for a fused-confidence launch: the smallest of 64 / 128 / 256 / 512 (and at least ``need``, one
     table row) whose shared-memory-limited residency reaches ``_AUTO_TARGET_WARPS`` warps per SM, else the largest.
 
     The kernels' shared memory grows with tables per group (``tph``: tens of KiB at tph 1024), so at 64 threads per CTA a
     large-tph geometry fits only a few CTAs per SM (3 at tph 1024 on an H100: 6 warps, 9% occupancy) and the per-table
     loops, a dependent global load + scatter per iteration, become latency bound; more threads per CTA add the warps the
-    shared memory forbids as extra CTAs. A small-tph geometry already reaches the target at 64 threads and keeps it."""
+    shared memory forbids as extra CTAs. A small-tph geometry already reaches the target at 64 threads and keeps it.
+    ``keep_warps`` (default the target) lowers the bar for keeping the smallest CTA (the manifesto kernels pass 24: a
+    geometry at 24+ warps per SM with 64 threads, e.g. nap 8 / tph 64 on the 5090 whose CTA slots run out first, keeps
+    the measured-best 64). ``smem_fn`` / ``smem_kw``: the kernel's shared-memory model (default the confidence one)."""
     props = torch.cuda.get_device_properties(torch.cuda.current_device())
     smem_sm = getattr(props, "shared_memory_per_multiprocessor", 100 * 1024)
     best = 0
@@ -200,8 +233,8 @@ def auto_threads(need: int, vec: int, d_out: int, tph: int, nap: int, d_in: int,
             continue
         best = t
         nstripe = max(t // (d_out // vec), 1)
-        ctas = min(32, max(smem_sm // (conf_smem_bytes(tph, nap, d_in, d_out, nstripe, bwd) + 1024), 1))
-        if ctas * (t // 32) >= _AUTO_TARGET_WARPS:
+        ctas = min(32, max(smem_sm // ((smem_fn or conf_smem_bytes)(tph, nap, d_in, d_out, nstripe, bwd, **smem_kw) + 1024), 1))
+        if ctas * (t // 32) >= (keep_warps if t == _AUTO_THREADS[0] else _AUTO_TARGET_WARPS):
             break
     return best or need
 
