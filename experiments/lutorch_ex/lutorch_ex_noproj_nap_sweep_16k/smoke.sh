@@ -1,0 +1,26 @@
+#!/bin/bash
+# 20-step smoke of nap6_pm with a live W&B check (retries ~2 min, the API lags); the smoke run is always deleted afterwards.
+HERE=$(cd "$(dirname "$0")" && pwd); W=$HOME/work; NP=$W/lutorch16k/noproj; SM=$NP/out/lutorch_ex_noproj_nap6_pm_16k_smoke
+export PATH=$W/envs/cc-shim:$PATH WANDB_BASE_URL=https://api.forge.coreweave.com WANDB_API_KEY=$WANDB_DEEPSPIKE_API_KEY
+export WANDB_DIR=$NP/wandb WANDB_CACHE_DIR=$NP/.wandb_cache WANDB_CONFIG_DIR=$NP/.wandb_config WANDB_DATA_DIR=$NP/.wandb_data
+source $W/envs/deepspike-ml-env.sh
+rm -rf $SM; mkdir -p $SM
+CART=conf_n1 EXP_NAME_OVERRIDE=lutorch_ex_noproj_nap6_pm_16k_smoke bash $HERE/run_one.sh nap6_pm $SM 20 || { echo "[smoke] FAILED"; exit 1; }
+python - <<'P'
+import wandb, time, json as _j
+api = wandb.Api(overrides={"base_url": "https://api.forge.coreweave.com", "entity": "deepspike-inc"})
+N = "lutorch_ex_noproj_nap6_pm_16k_smoke"
+def find(): return list(api.runs("deepspike-inc/tally_transformer", filters={"display_name": N}))
+ok_any = False
+for attempt in range(9):
+    ok_any = False
+    for r in find():
+        r.load(force=True); hk = list(r.scan_history(keys=["val_bpb"], page_size=10)); sj = _j.dumps(dict(r.summary._json_dict))
+        ok = (len(hk) > 0 or "val_bpb" in sj) and r.group == "lutorch_ex" and "nap_sweep" in r.tags
+        print("[smoke-check]", attempt, r.id, r.state, r.group, r.tags, "hist rows", len(hk), "ok", ok, flush=True); ok_any = ok_any or ok
+    if ok_any: break
+    time.sleep(15)
+for r in find(): r.delete(delete_artifacts=True); print("[smoke-check] deleted", r.id, flush=True)
+assert ok_any, "metrics/tag/group missing"
+print("[smoke] W&B CHECK OK")
+P
