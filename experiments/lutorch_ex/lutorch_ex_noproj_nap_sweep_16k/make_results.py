@@ -21,7 +21,7 @@ def ms_median(p):
     if os.path.exists(p):
         for l in open(p, errors="replace"):
             m = re.match(r"^step\s+(\d+) loss=\S+ ema=\S+ tv=\S+ lr=\S+ step_ms=(\d+)", l)
-            if m and int(m.group(1)) >= 100: ms.append(int(m.group(1)))
+            if m and int(m.group(1)) >= 100: ms.append(int(m.group(2)))
     return statistics.median(ms) if ms else None
 def f(x): return "-" if x is None else f"{x:.4f}"
 def fm(x): return "-" if x is None else f"{x:.0f}"
