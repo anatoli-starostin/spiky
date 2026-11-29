@@ -14,7 +14,7 @@ export EXP_NAME=${EXP_NAME_OVERRIDE:-$(python3 -c "import json,sys;print(json.lo
 export NO_INPUT_PROJ=1 ANCHOR_MODE=single DIVERGE_AFTER_STEP=${DIVERGE_AFTER_STEP:-500}
 export WANDB_PROJECT_OVERRIDE=tally_transformer WANDB_ENTITY=deepspike-inc WANDB_PROJECT=tally_transformer WANDB_RUN_GROUP=lutorch_ex
 export WANDB_BASE_URL=https://api.forge.coreweave.com WANDB_API_KEY=$WANDB_DEEPSPIKE_API_KEY
-export EXTRA_TAGS=${EXTRA_TAGS:-lutorch_ex,$CART,single-probe,no-input-projection,fan-out,16k,conf-score,nap_sweep,$RUN}
+export EXTRA_TAGS=${EXTRA_TAGS:-lutorch_ex,$CART,single-probe,no-input-projection,fan-out,16k,conf-score,nap_sweep,${RUN%%_*},$RUN}
 # writable W&B dirs (read-only ~/.cache broke wandb init on this worker)
 export WANDB_DIR=$NP/wandb WANDB_CACHE_DIR=$NP/.wandb_cache WANDB_CONFIG_DIR=$NP/.wandb_config WANDB_DATA_DIR=$NP/.wandb_data
 mkdir -p $WANDB_DIR $WANDB_CACHE_DIR $WANDB_CONFIG_DIR $WANDB_DATA_DIR $OUT_DIR
