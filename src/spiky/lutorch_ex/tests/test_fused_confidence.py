@@ -297,3 +297,40 @@ def test_d_out_one_cta_cannot_cover_is_not_a_cuda_case():
     x = torch.randn(3, 1, 6, device="cuda")
     with torch.no_grad(), pytest.raises(RuntimeError, match=r"d_out=4100 needs 1056 threads.*Construct ConfidenceLUT"):
         FusedConfidenceLUT(spec, read_top_n=1, seed=0).cuda().eval()(x)
+
+
+# -- default (auto) launch size: large tables-per-group geometries get more threads per CTA -----------------------------
+
+def test_auto_threads_grow_with_tph_and_keep_the_small_geometry():
+    """Unset thread counts are sized from the geometry (``auto_threads``): the small-tph default stays 64, and a large
+    tph (shared memory per CTA ~ tph) gets more threads so that few resident CTAs still make enough warps."""
+    from spiky.lutorch_ex.cartridges._cuda_ext import auto_threads
+    small = auto_threads(32, 4, 48, 64, 8, 384, bwd=True)
+    mid = auto_threads(32, 4, 48, 256, 4, 384, bwd=True)
+    big = auto_threads(32, 4, 48, 1024, 4, 384, bwd=True)
+    assert small == 64 <= mid <= big and big > 64
+    assert CudaKnobs(fwd_threads=64, bwd_threads=64).bwd_threads == 64              # explicit values are kept
+
+
+@pytest.mark.parametrize("n", [1, 2])
+def test_auto_threads_do_not_change_the_result(n):
+    """Default knobs (auto threads) at a large tph (auto picks more than 64 threads) vs the reference."""
+    ref, cud = _pair(n, anchor_mode="single", rate=0.2, h_in=1, h_out=4, tph=512, nap=4, d=48)
+    torch.manual_seed(0)
+    x = torch.randn(64, 1, 48, device="cuda")
+    go = torch.randn(64, 4, 48, device="cuda")
+    g = torch.Generator(device="cuda").manual_seed(1)
+    keep = torch.rand(64, 4, 512, device="cuda", generator=g) < 0.8
+    ref._table_dropout_mask = lambda B_, dev, dt: keep.to(dt) / 0.8
+    cud._keep_flags = lambda B_, dev: keep
+    res = []
+    for mod in (ref, cud):
+        xi = x.clone().requires_grad_(True)
+        y = mod._forward_impl(xi) if mod is ref else mod(xi)
+        y.backward(go)
+        res.append((y.detach(), xi.grad, {k: p.grad.clone() for k, p in mod.named_parameters() if p.grad is not None}))
+        mod.zero_grad(set_to_none=True)
+    _close(res[1][0], res[0][0], "forward")
+    _close(res[1][1], res[0][1], "grad x")
+    for k in res[0][2]:
+        _close(res[1][2][k], res[0][2][k], f"grad {k}")

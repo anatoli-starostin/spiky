@@ -7,7 +7,7 @@ from __future__ import annotations
 import torch
 
 from . import _fallback
-from ._cuda_ext import Extension, _launch, _row_launch, device_problem, not_covered, row_problem
+from ._cuda_ext import Extension, _launch, _row_launch, auto_threads, device_problem, not_covered, row_problem
 from ._dtypes import _CUDA_INPUT_DTYPES, _CUDA_TABLE_DTYPES, unsupported_dtype
 
 EXT = Extension("lutorch_ex_fused_confidence", ["fused_confidence.cu"])     # the default score: abs / none / sigmoid / all
@@ -77,6 +77,13 @@ class FusedConfidence(torch.autograd.Function):
         # d_out and each thread count is raised to cover one table row (a no-op at the default knobs for d_out <= 256
         # divisible by 4, so those launches are unchanged).
         fwd_threads, bwd_threads, vec = _launch(knobs, W2.shape[1], weights.dtype)
+        if not (knobs.fwd_threads and knobs.bwd_threads):                # unset: sized from the geometry (auto_threads)
+            need = _row_launch(knobs, W2.shape[1], weights.dtype)[1]
+            geom = (W2.shape[1], anc_a.shape[1], nap, z.shape[2])
+            if not knobs.fwd_threads:
+                fwd_threads = auto_threads(need, vec, *geom, bwd=False)
+            if not knobs.bwd_threads:
+                bwd_threads = auto_threads(need, vec, *geom, bwd=True)
         out = ext.confidence_fwd(z, anc_a, anc_b, W2, keep, keep_scale, log_beta, log_gamma, log_tau,
                                  nap, n, fwd_threads, knobs.rows_per_cta, vec, out_bf16)
         ctx.save_for_backward(z, weights, log_beta, log_gamma, log_tau, anc_a, anc_b, keep)
