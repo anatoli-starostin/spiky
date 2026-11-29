@@ -17,6 +17,7 @@ from nanochat.common import get_base_dir
 from noproj_geometry import make_spec, make_proj
 from probe_bias import ProbeBiasFFN, probe_bias_stats
 from probe_thr import ProbeThrConfidenceLUT, probe_thr_stats
+from relu_blend import ReluBlend
 from model_build import build_model
 from conf_score_cfg import conf_score_kwargs   # lut_conf_margin_fn / _margin_norm / _score_gate / _gate_bits (+ legacy lut_conf_score)
 from fixed_eval import evaluate_bpb_fixed, eval_config
@@ -45,7 +46,7 @@ WANDB_PROJECT = os.environ.get("WANDB_PROJECT_OVERRIDE")                      # 
 _BUILDERS = {"fss_smooth": "FusedSoftSignSmoothLUT", "conf_n1": "ConfidenceLUT(read_top_n=1)",
              "fconf_n1": "FusedConfidenceLUT(read_top_n=1)", "fconf_n2": "FusedConfidenceLUT(read_top_n=2)",
              "conf_n2": "ConfidenceLUT(read_top_n=2)", "quant": "QuantisedConfidenceLUT(p2_int8, read_top_n=2)",
-             "fmh": "FusedManifestoHardLUT", "fms": "FusedManifestoSoftLUT", "fss_hard": "FusedSoftSignHardLUT"}
+             "relu_blend": "ReluBlend (relu of 512 single-anchor coords -> per-head Linear(512,48))", "fmh": "FusedManifestoHardLUT", "fms": "FusedManifestoSoftLUT", "fss_hard": "FusedSoftSignHardLUT"}
 assert CART in _BUILDERS, f"CART must be one of {list(_BUILDERS)}, got {CART}"
 CFG = os.environ["ABL47_CONFIG"]
 OUT_DIR = os.environ["OUT_DIR"]; os.makedirs(OUT_DIR, exist_ok=True)
@@ -84,6 +85,9 @@ model = build_model(cb, VOCAB, device=DEVICE)
 def make_cart(seed):
     spec = make_spec(cfg, NO_INPUT_PROJ, ANCHOR_MODE)
     base = dict(seed=seed, weight_init_std=cfg["lut_init_weights_noise"], table_dropout_rate=DROP)
+    if CART == "relu_blend":
+        assert NO_INPUT_PROJ and ANCHOR_MODE == "single"
+        return ReluBlend(spec, seed=seed)
     if CART in ("conf_n1", "conf_n2", "fconf_n1", "fconf_n2"):
         n = 1 if CART.endswith("n1") else 2
         cls = FusedConfidenceLUT if CART.startswith("f") else ConfidenceLUT     # same maths; the fused one trains faster
@@ -118,14 +122,14 @@ for i, b in enumerate(model.blocks):
         f = ProbeBiasFFN(f.proj, cfg["n_embd"]).to(DEVICE); f.cart = f.proj.cartridge      # same module objects as the control
     b.ffn = f; carts.append(f.cart)
 # NO manual init override: the library default (faithful OLD small-std) is now the main default.
-print(f"[init] CART={CART} ({_BUILDERS[CART]}) tables std(b0)={carts[0].weights.std().item():.6f} "
+print(f"[init] CART={CART} ({_BUILDERS[CART]}) tables std(b0)={carts[0].weights.std().item() if hasattr(carts[0], 'weights') else float('nan'):.6f} "
       f"compress std(b0)={'none' if NO_INPUT_PROJ else format(model.blocks[0].ffn.proj.compress.weight.std().item(), '.6f')} "
       f"decompress all_zero(b0)={bool((model.blocks[0].ffn.proj.decompress.weight==0).all().item())}")
 total_params = sum(p.numel() for p in model.parameters())
 print(f"CART={CART} blocks={len(model.blocks)} carts={len(carts)} params={total_params:,} "
       f"TV_lambda={TV_LAMBDA} dropout={DROP} N_STEPS={N_STEPS} RUN_TAG={RUN_TAG}")
 
-lut_ids = {id(c.weights) for c in carts}
+lut_ids = {id(c.weights) for c in carts if hasattr(c, 'weights')}
 decay, nodecay = [], []
 for p in model.parameters():
     if p.requires_grad:
@@ -171,6 +175,7 @@ _DESC = {"fss_smooth": "FusedSoftSignSmooth cartridge (Gen-2 soft-sign, smooth b
          "fconf_n2": "FusedConfidenceLUT with read_top_n=2 (generalised confidence score; fused kernels).",
          "conf_n2": "ConfidenceLUT with read_top_n=2 (learned-margin confidence score, two-cell tau-blended read).",
          "quant": "QuantisedConfidenceLUT read_top_n=2, p2_int8 (power-of-two int8 quant-aware read, straight-through STE).",
+         "relu_blend": "ReLU blend (no LUT): relu of the 512 single-anchor coordinates per head -> per-head Linear(512,48).",
          "fmh": "FusedManifestoHard cartridge (hard argmax LUT read).",
          "fms": "FusedManifestoSoft cartridge (soft temperature-blended LUT read).",
          "fss_hard": "FusedSoftSignHard cartridge (Gen-2 soft-sign, hard read)."}
@@ -181,10 +186,11 @@ cfg_log["description"] = (f"{_DESC[CART]} Champion topology h8/tph64/nap8/d48 (6
                           f"faithful small-std default init."
                           + (" No input projection: fan-out h_in=1,h_out=8,d_in=n_embd (every head reads the whole stream)." if NO_INPUT_PROJ else "")
                           + (f" anchor_mode={ANCHOR_MODE}." if ANCHOR_MODE != "pairs" else "")
+                          + (" RELU BLEND replaces the LUT cartridge: per head the control's 512 single anchors (64x8) -> relu -> Linear(512,48)+bias; decompress 384->384 kept (zero-init); no tables so TV=0 and no table dropout; param count is NOT the champion's." if CART == "relu_blend" else "")
                           + (" PROBE THR: per-probe trainable zero-init threshold t_p (4096/layer) added to the gathered probe value inside ConfidenceLUT; wd 0, lr as other params." if PROBE_THR else "")
                           + (" PROBE BIAS: per-layer trainable zero-init vector b in R^n_embd added to the cartridge input (u = h + b), per-coordinate threshold -b; wd 0, lr as other params." if PROBE_BIAS else ""))
 cfg_log.update(cart_class=type(carts[0]).__name__, no_input_proj=NO_INPUT_PROJ, probe_bias=PROBE_BIAS, probe_thr=PROBE_THR, anchor_mode=ANCHOR_MODE,
-               conf_score_kwargs={k: v for k, v in (conf_score_kwargs(cfg) if CART not in ("fss_smooth", "fmh", "fms", "fss_hard") else {}).items()})
+               conf_score_kwargs={k: v for k, v in (conf_score_kwargs(cfg) if CART not in ("fss_smooth", "fmh", "fms", "fss_hard", "relu_blend") else {}).items()})
 tracker = Tracker.start(cfg_log, OUT_DIR, grad_accum=grad_accum, total_params=total_params,
                         extra_tags=EXTRA_TAGS or ["lutorch_ex", CART, f"tv:{TV_LAMBDA:g}", f"drop:{DROP:g}"])
 csv_path = os.path.join(OUT_DIR, "metrics.csv")
@@ -205,7 +211,7 @@ for step in range(start_step + 1, N_STEPS + 1):
         x, y = next(train_loader)
         loss = model(x, y); (loss / grad_accum).backward(); acc += loss.item() / grad_accum
     tv = cell_tv_penalty(model)
-    if TV_LAMBDA > 0: (TV_LAMBDA * tv).backward()
+    if TV_LAMBDA > 0 and tv.requires_grad: (TV_LAMBDA * tv).backward()   # relu_blend has no tables: tv is a grad-less 0
     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     opt.step()
     torch.cuda.synchronize(); step_ms = (time.perf_counter() - t0) * 1e3
