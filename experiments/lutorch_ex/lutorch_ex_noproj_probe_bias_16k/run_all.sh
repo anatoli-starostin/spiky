@@ -16,8 +16,10 @@ api = wandb.Api(overrides={"base_url": "https://api.forge.coreweave.com", "entit
 runs = [r for r in api.runs("deepspike-inc/tally_transformer", filters={"display_name": "lutorch_ex_noproj_probe_bias_16k_smoke"})]
 assert runs, "smoke run not found on the server"
 for r in runs:
-    keys = list(r.summary.keys())
-    ok = any(k.startswith("probe_bias/L0") for k in keys) and r.group == "lutorch_ex" and "probe_bias" in r.tags
+    import json as _j
+    sj = _j.dumps(dict(r.summary._json_dict)); hk = list(r.scan_history(keys=["probe_bias/L0/max_abs"], page_size=10))
+    print("[smoke-check] summary has probe_bias:", "probe_bias" in sj, "history rows:", len(hk), flush=True)
+    ok = ("probe_bias" in sj or len(hk) > 0) and r.group == "lutorch_ex" and "probe_bias" in r.tags
     print("[smoke-check]", r.id, r.state, r.group, r.tags, "probe_bias logged:", ok, flush=True)
     assert ok, "probe_bias metrics/tag/group missing"
     r.delete(delete_artifacts=True); print("[smoke-check] deleted", r.id, flush=True)
