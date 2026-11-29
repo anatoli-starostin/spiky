@@ -1,0 +1,3 @@
+# no-projection control, nap = 10 sweep (ds-h100-anatoly)
+Configs `nap10_{pm,tph,pd}.json` = `../lutorch_ex_conf_n1_single_noproj_5k16s/config.json` with only exp_name, lut_n_anchor_pairs (10) and lut_tables_per_head (16 / 64 / 51) changed (`control_ref.json` = the control config).
+Run: `chain.py` (restartable chain of the 3 runs, `CART=fconf_n1`, NO_INPUT_PROJ=1 ANCHOR_MODE=single DIVERGE_AFTER_STEP=500; env in `env.sh`, parity check `parity.sh`). The scripts hardcode the h100 worker's paths. Results: deepspike-ml branch experiment/nap-sweep-h100, research/tally_transformer/results/series_nap_sweep_h100/.
