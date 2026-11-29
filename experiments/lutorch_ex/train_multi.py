@@ -180,6 +180,7 @@ csv_f = open(csv_path, "a" if start_step else "w", newline=""); csv_w = csv.writ
 if not start_step:
     csv_w.writerow(["step", "train_loss", "val_bpb", "lut_tv", "step_ms"])
 
+bpb = None   # set by the periodic eval; stays None when resuming at the final step (loop body never runs)
 model.train(); t_run = time.time()
 for step in range(start_step + 1, N_STEPS + 1):
     s = lr_scale(step)
@@ -215,6 +216,9 @@ for step in range(start_step + 1, N_STEPS + 1):
     if step % CKPT_EVERY == 0 or step == N_STEPS:
         save_ckpt(step)
 csv_f.close()
+if bpb is None:   # resumed at step == N_STEPS: evaluate the loaded final checkpoint so the summary has a real final_val_bpb
+    model.eval(); bpb = evaluate_bpb_fixed(model, tok, token_bytes, SEQ, DEVICE, **EVAL); model.train(); best = min(best, bpb)
+    print(f"[VAL] resumed final step {N_STEPS}: bpb={bpb:.4f}")
 peak = torch.cuda.max_memory_allocated() / 1e9
 summary = {"exp_name": cfg_log["exp_name"], "cart": CART, "best_val_bpb": best,
            "total_params": total_params, "peak_gb": round(peak, 3),

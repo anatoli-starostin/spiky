@@ -7,7 +7,7 @@ export PATH=$W/envs/cc-shim:$PATH
 export AWS_ACCESS_KEY_ID=$DEEPSPIKE_DATA_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY=$DEEPSPIKE_DATA_SECRET_ACCESS_KEY AWS_ENDPOINT_URL_S3=https://storage.eu-north1.nebius.cloud AWS_DEFAULT_REGION=eu-north1
 AWS=$W/envs/awscli/bin/aws
 # class per run (60-step parity vs reference, see README): pm = reference ConfidenceLUT (fused agrees only to ~3 digits there and is slower), tph/pd = fused; nap4_pm: fused agrees to 4+ digits at step 60 (7.4773 vs 7.4773) but is 3.3x slower (1303 vs 390 ms/step) -> reference
-cart_of() { case $1 in nap6_pm|nap4_pm) echo conf_n1;; *) echo fconf_n1;; esac; }
+cart_of() { case $1 in nap6_pm|nap4_pm) echo conf_n1;; nap4_manifesto_hard) echo fmh;; *) echo fconf_n1;; esac; }
 for r in ${RUNS:-nap6_pm nap6_tph nap6_pd}; do
   name=$(python3 -c "import json;print(json.load(open('$HERE/$r.json'))['exp_name'])"); d=$OUT_ROOT/$name
   if python3 -c "import json,sys;sys.exit(0 if json.load(open('$d/summary.json')).get('step')==16000 else 1)" 2>/dev/null; then echo "[chain] skip $name (done)"; continue; fi
