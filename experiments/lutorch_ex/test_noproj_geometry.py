@@ -9,8 +9,7 @@ CFG = json.load(open(os.path.join(os.path.dirname(__file__), "lutorch_ex_conf_n1
 
 def _cart(spec, seed=1000):
     return ConfidenceLUT(spec, read_top_n=1, beta_init=CFG["lut_learned_margin_beta_init"],
-                         gamma_init=CFG["lut_learned_margin_gamma_init"], read_tau_init=CFG["lut_read_tau"],
-                         read_tau_learnable=True, seed=seed, weight_init_std=CFG["lut_init_weights_noise"],
+                         gamma_init=CFG["lut_learned_margin_gamma_init"], seed=seed, weight_init_std=CFG["lut_init_weights_noise"],
                          table_dropout_rate=0.2)
 
 
@@ -41,5 +40,16 @@ def test_flags_on_geometry():
     assert p.cartridge.weights.grad is not None
 
 
+def test_no_decompress_one_head():
+    cfg = dict(CFG, lut_n_heads=1, lut_inner_out_dim=384, lut_tables_per_head=64, lut_n_anchor_pairs=8)
+    spec = make_spec(cfg, True, "single")
+    assert (spec.h_in, spec.h_out, spec.d_in, spec.d_out, spec.tph) == (1, 1, 384, 384, 64)
+    p = make_proj(_cart(spec), 384, True, True).float().cuda()
+    assert sorted(n.split(".")[0] for n, _ in p.named_parameters()) == ["cartridge"] * len(list(p.parameters()))
+    x = torch.randn(64, 384, device="cuda", requires_grad=True)
+    y = p(x); assert y.shape == (64, 384) and y.abs().max() < 0.05; y.sum().backward()   # ~no-op at init (std 1e-3 tables)
+    assert p.cartridge.weights.grad is not None and p.cartridge.weights.shape[-1] == 384
+
+
 if __name__ == "__main__":
-    test_flags_off_equals_old(); test_flags_on_geometry(); print("OK")
+    test_flags_off_equals_old(); test_flags_on_geometry(); test_no_decompress_one_head(); print("OK")

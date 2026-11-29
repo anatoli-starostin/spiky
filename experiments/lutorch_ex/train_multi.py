@@ -36,6 +36,8 @@ CART = os.environ["CART"]
 # anchor_mode="single" (single probes z[a]>0; needs nap <= d_in).
 NO_INPUT_PROJ = os.environ.get("NO_INPUT_PROJ", "0") == "1"
 ANCHOR_MODE = os.environ.get("ANCHOR_MODE", "pairs")
+# NO_DECOMPRESS=1 -> no decompress Linear: the cartridge output (h_out*d_out == n_embd) goes straight to the residual.
+NO_DECOMPRESS = os.environ.get("NO_DECOMPRESS", "0") == "1"
 EXTRA_TAGS = [t for t in os.environ.get("EXTRA_TAGS", "").split(",") if t]   # replaces the default tags when set
 WANDB_PROJECT = os.environ.get("WANDB_PROJECT_OVERRIDE")                      # default: the tools' project (Spiky)
 _BUILDERS = {"fss_smooth": "FusedSoftSignSmoothLUT", "conf_n1": "ConfidenceLUT(read_top_n=1)",
@@ -98,7 +100,7 @@ class LutorchExFFN(nn.Module):
     def __init__(self, n_embd, seed):
         super().__init__()
         self.cart = make_cart(seed)
-        self.proj = make_proj(self.cart, n_embd, NO_INPUT_PROJ).float()      # fp32 island
+        self.proj = make_proj(self.cart, n_embd, NO_INPUT_PROJ, NO_DECOMPRESS).float()      # fp32 island
     def forward(self, x):
         return self.proj(x.float())
 
@@ -110,7 +112,8 @@ for i, b in enumerate(model.blocks):
 # NO manual init override: the library default (faithful OLD small-std) is now the main default.
 print(f"[init] CART={CART} ({_BUILDERS[CART]}) tables std(b0)={carts[0].weights.std().item():.6f} "
       f"compress std(b0)={'none' if NO_INPUT_PROJ else format(model.blocks[0].ffn.proj.compress.weight.std().item(), '.6f')} "
-      f"decompress all_zero(b0)={bool((model.blocks[0].ffn.proj.decompress.weight==0).all().item())}")
+      f"decompress={'none' if NO_DECOMPRESS else 'all_zero(b0)=' + str(bool((model.blocks[0].ffn.proj.decompress.weight==0).all().item()))} "
+      f"table |max|(b0)={carts[0].weights.abs().max().item():.5f}")
 total_params = sum(p.numel() for p in model.parameters())
 print(f"CART={CART} blocks={len(model.blocks)} carts={len(carts)} params={total_params:,} "
       f"TV_lambda={TV_LAMBDA} dropout={DROP} N_STEPS={N_STEPS} RUN_TAG={RUN_TAG}")
@@ -170,8 +173,9 @@ cfg_log["description"] = (f"{_DESC[CART]} Champion topology h8/tph64/nap8/d48 (6
                           f"cell-TV lambda=10 and head-dropout 0.2, {N_STEPS}-step cosine schedule, seed 1, "
                           f"faithful small-std default init."
                           + (" No input projection: fan-out h_in=1,h_out=8,d_in=n_embd (every head reads the whole stream)." if NO_INPUT_PROJ else "")
-                          + (f" anchor_mode={ANCHOR_MODE}." if ANCHOR_MODE != "pairs" else ""))
-cfg_log.update(cart_class=type(carts[0]).__name__, no_input_proj=NO_INPUT_PROJ, anchor_mode=ANCHOR_MODE,
+                          + (f" anchor_mode={ANCHOR_MODE}." if ANCHOR_MODE != "pairs" else "")
+                          + (" NO decompress Linear: cartridge output (d_out=n_embd) goes directly to the residual." if NO_DECOMPRESS else ""))
+cfg_log.update(cart_class=type(carts[0]).__name__, no_input_proj=NO_INPUT_PROJ, no_decompress=NO_DECOMPRESS, anchor_mode=ANCHOR_MODE,
                conf_score_kwargs={k: v for k, v in (conf_score_kwargs(cfg) if CART not in ("fss_smooth", "fmh", "fms", "fss_hard") else {}).items()})
 tracker = Tracker.start(cfg_log, OUT_DIR, grad_accum=grad_accum, total_params=total_params,
                         extra_tags=EXTRA_TAGS or ["lutorch_ex", CART, f"tv:{TV_LAMBDA:g}", f"drop:{DROP:g}"])
