@@ -16,6 +16,7 @@ from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit
 from nanochat.common import get_base_dir
 from noproj_geometry import make_spec, make_proj
 from probe_bias import ProbeBiasFFN, probe_bias_stats
+from probe_thr import ProbeThrConfidenceLUT, probe_thr_stats
 from model_build import build_model
 from conf_score_cfg import conf_score_kwargs   # lut_conf_margin_fn / _margin_norm / _score_gate / _gate_bits (+ legacy lut_conf_score)
 from fixed_eval import evaluate_bpb_fixed, eval_config
@@ -38,6 +39,7 @@ CART = os.environ["CART"]
 NO_INPUT_PROJ = os.environ.get("NO_INPUT_PROJ", "0") == "1"
 ANCHOR_MODE = os.environ.get("ANCHOR_MODE", "pairs")
 PROBE_BIAS = os.environ.get("PROBE_BIAS", "0") == "1"   # opt-in: trainable zero-init vector added to the FFN input (probe_bias.py)
+PROBE_THR = os.environ.get("PROBE_THR", "0") == "1"   # opt-in: trainable zero-init threshold per probe inside ConfidenceLUT (probe_thr.py)
 EXTRA_TAGS = [t for t in os.environ.get("EXTRA_TAGS", "").split(",") if t]   # replaces the default tags when set
 WANDB_PROJECT = os.environ.get("WANDB_PROJECT_OVERRIDE")                      # default: the tools' project (Spiky)
 _BUILDERS = {"fss_smooth": "FusedSoftSignSmoothLUT", "conf_n1": "ConfidenceLUT(read_top_n=1)",
@@ -85,6 +87,9 @@ def make_cart(seed):
     if CART in ("conf_n1", "conf_n2", "fconf_n1", "fconf_n2"):
         n = 1 if CART.endswith("n1") else 2
         cls = FusedConfidenceLUT if CART.startswith("f") else ConfidenceLUT     # same maths; the fused one trains faster
+        if PROBE_THR:
+            assert CART == "conf_n1" and NO_INPUT_PROJ and ANCHOR_MODE == "single"
+            cls = ProbeThrConfidenceLUT
         assert cls is not None, f"CART={CART}: this library has no FusedConfidenceLUT"
         tau = dict(read_tau_init=cfg["lut_read_tau"], read_tau_learnable=bool(cfg["lut_read_tau_learnable"])) if n == 2 else {}
         return cls(spec, read_top_n=n, **tau, **conf_score_kwargs(cfg), **base)
@@ -176,8 +181,9 @@ cfg_log["description"] = (f"{_DESC[CART]} Champion topology h8/tph64/nap8/d48 (6
                           f"faithful small-std default init."
                           + (" No input projection: fan-out h_in=1,h_out=8,d_in=n_embd (every head reads the whole stream)." if NO_INPUT_PROJ else "")
                           + (f" anchor_mode={ANCHOR_MODE}." if ANCHOR_MODE != "pairs" else "")
+                          + (" PROBE THR: per-probe trainable zero-init threshold t_p (4096/layer) added to the gathered probe value inside ConfidenceLUT; wd 0, lr as other params." if PROBE_THR else "")
                           + (" PROBE BIAS: per-layer trainable zero-init vector b in R^n_embd added to the cartridge input (u = h + b), per-coordinate threshold -b; wd 0, lr as other params." if PROBE_BIAS else ""))
-cfg_log.update(cart_class=type(carts[0]).__name__, no_input_proj=NO_INPUT_PROJ, probe_bias=PROBE_BIAS, anchor_mode=ANCHOR_MODE,
+cfg_log.update(cart_class=type(carts[0]).__name__, no_input_proj=NO_INPUT_PROJ, probe_bias=PROBE_BIAS, probe_thr=PROBE_THR, anchor_mode=ANCHOR_MODE,
                conf_score_kwargs={k: v for k, v in (conf_score_kwargs(cfg) if CART not in ("fss_smooth", "fmh", "fms", "fss_hard") else {}).items()})
 tracker = Tracker.start(cfg_log, OUT_DIR, grad_accum=grad_accum, total_params=total_params,
                         extra_tags=EXTRA_TAGS or ["lutorch_ex", CART, f"tv:{TV_LAMBDA:g}", f"drop:{DROP:g}"])
@@ -185,7 +191,8 @@ csv_path = os.path.join(OUT_DIR, "metrics.csv")
 csv_f = open(csv_path, "a" if start_step else "w", newline=""); csv_w = csv.writer(csv_f)
 if not start_step:
     csv_w.writerow(["step", "train_loss", "val_bpb", "lut_tv", "step_ms"]
-                   + ([f"probe_bias_L{i}_{k}" for i in range(len(model.blocks)) for k in ("mean_abs", "max_abs")] if PROBE_BIAS else []))
+                   + ([f"probe_bias_L{i}_{k}" for i in range(len(model.blocks)) for k in ("mean_abs", "max_abs")] if PROBE_BIAS else [])
+                   + ([f"probe_thr_L{i}_{k}" for i in range(len(model.blocks)) for k in ("mean_abs", "max_abs")] if PROBE_THR else []))
 
 model.train(); t_run = time.time()
 for step in range(start_step + 1, N_STEPS + 1):
@@ -218,10 +225,13 @@ for step in range(start_step + 1, N_STEPS + 1):
         best = min(best, bpb)
         print(f"[VAL] step {step}: bpb={bpb:.4f}")
         pbs = probe_bias_stats(model) if PROBE_BIAS else {}
+        pts = probe_thr_stats(model) if PROBE_THR else {}
+        if PROBE_THR: print("[probe_thr] " + " ".join(f"L{i}:{pts[f'probe_thr/L{i}/mean_abs']:.4f}/{pts[f'probe_thr/L{i}/max_abs']:.4f}" for i in range(len(model.blocks))), flush=True)
         if PROBE_BIAS: print("[probe_bias] " + " ".join(f"L{i}:{pbs[f'probe_bias/L{i}/mean_abs']:.4f}/{pbs[f'probe_bias/L{i}/max_abs']:.4f}" for i in range(len(model.blocks))), flush=True)
         csv_w.writerow([step, f"{acc:.6f}", f"{bpb:.6f}", f"{tv.item():.6e}", f"{step_ms:.1f}"]
-                       + [f"{pbs[f'probe_bias/L{i}/{k}']:.6e}" for i in range(len(model.blocks)) for k in ("mean_abs", "max_abs")] * PROBE_BIAS); csv_f.flush()
-        tracker.eval_step(step, bpb, ema, {"lut_tv": float(tv.item()), "val/bpb": bpb, **pbs}, model)
+                       + ([f"{pbs[f'probe_bias/L{i}/{k}']:.6e}" for i in range(len(model.blocks)) for k in ("mean_abs", "max_abs")] if PROBE_BIAS else [])
+                       + ([f"{pts[f'probe_thr/L{i}/{k}']:.6e}" for i in range(len(model.blocks)) for k in ("mean_abs", "max_abs")] if PROBE_THR else [])); csv_f.flush()
+        tracker.eval_step(step, bpb, ema, {"lut_tv": float(tv.item()), "val/bpb": bpb, **pbs, **pts}, model)
     if step % CKPT_EVERY == 0 or step == N_STEPS:
         save_ckpt(step)
 csv_f.close()
