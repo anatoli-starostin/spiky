@@ -115,6 +115,7 @@ COMPILE_CASES = [dict(margin_fn="abs", margin_norm="none", **gate_kw("sigmoid", 
                  dict(margin_fn="relu2", margin_norm="nap", **gate_kw("none", None)),
                  dict(margin_fn="silu", margin_norm="none", **gate_kw("sigmoid", "all")),
                  dict(margin_fn="gelu", margin_norm="popcount", **gate_kw("sigmoid", "positive")),
+                 dict(margin_fn="square", margin_norm="none", **gate_kw("sigmoid", "all")),
                  dict(margin_fn="abs", margin_norm="nap", **gate_kw("none", None))]
 
 
@@ -188,7 +189,7 @@ def test_default_options_spelled_out_run_the_default_kernels(n, anchor_mode):
 
 # ===== 4./5. the MLP equivalences through the kernels ====================================================================
 
-@pytest.mark.parametrize("mf", ["relu", "relu2", "silu", "gelu"])
+@pytest.mark.parametrize("mf", ["relu", "relu2", "silu", "gelu", "square"])
 def test_fused_one_probe_table_is_one_hidden_unit(mf):
     """Same setup as the reference test: tph = d_in, nap = 1, single anchors (a permutation), no norm, no gate, n = 1:
     the kernel's output is sum_t m(z[a_t]) W_t[1]; W_t[0] gets zero gradient for relu / relu2."""

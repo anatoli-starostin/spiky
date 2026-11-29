@@ -137,7 +137,7 @@ Confidence (`ConfidenceLUT`, `FusedConfidenceLUT`, `QuantisedConfidenceLUT`, `Fu
 | argument | default | meaning |
 | --- | --- | --- |
 | `read_top_n` | required | `1` = one scored cell per table, `2` = a scored two-cell blend; omitting it raises `TypeError` |
-| `margin_fn` | `"abs"` | the margin function `m` applied to the signed probe value `u`: `"abs"`, `"relu"`, `"relu2"`, `"silu"`, `"gelu"` (exact erf); the quantised classes take `abs`, `relu`, `relu2` only (`ValueError` for `silu` / `gelu`) |
+| `margin_fn` | `"abs"` | the margin function `m` applied to the signed probe value `u`: `"abs"`, `"relu"`, `"relu2"`, `"silu"`, `"gelu"` (exact erf), `"square"` (u²; its gate sees β·u²); the quantised classes take `abs`, `relu`, `relu2` only (`ValueError` for `silu` / `gelu`) |
 | `margin_norm` | `"none"` | the normalisation `D` of the margin sum: `"none"` (1), `"popcount"` (`max(#{m(u_j) > 0}, 1)`), `"nap"` |
 | `score_gate` | `"sigmoid"` | `"sigmoid"`: `G = exp(γ Σ log σ(β\|u_j\|))`; `"none"`: `G = 1`, no `β`, `γ` exist (and `beta_init`, `gamma_init`, `learnable_score`, `gate_bits` raise `ValueError`) |
 | `gate_bits` | `"all"` | `score_gate="sigmoid"` only: `"all"` probes enter the gate, or only the `"positive"` ones (`m(u_j) > 0`) |

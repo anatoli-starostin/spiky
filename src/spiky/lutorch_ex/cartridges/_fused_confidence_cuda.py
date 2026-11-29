@@ -18,7 +18,7 @@ REFERENCE = "ConfidenceLUT"
 # options pick it here: the default triple is EXT itself (the module that always existed, the same kernels), and each
 # other triple is JIT-built the first time a cartridge with those options runs. One module holding every combination
 # would instantiate 45 x the kernels in a single compile.
-MARGIN_FNS = ("abs", "relu", "relu2", "silu", "gelu")
+MARGIN_FNS = ("abs", "relu", "relu2", "silu", "gelu", "square")
 MARGIN_NORMS = ("none", "popcount", "nap")
 _GATES = {("none", None): 0, ("sigmoid", "all"): 1, ("sigmoid", "positive"): 2}
 _EXTS: dict = {}
