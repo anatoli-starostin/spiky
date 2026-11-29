@@ -39,6 +39,9 @@
 
 namespace {
 
+#ifndef CHUNKS_PER_LANE
+#define CHUNKS_PER_LANE 2
+#endif
 constexpr int MAX_NAP = 16;
 constexpr int HARD = 0;
 constexpr int SOFT = 1;
@@ -59,27 +62,24 @@ __host__ __device__ inline size_t align16(size_t n) { return (n + 15) & ~size_t(
 
 // Shared-memory layout, identical on host (size) and device (pointers).
 struct Smem {
-    size_t zs, gos, gzs, w1, w2, cs, cas, rc, ra, cf, ia, ib, t1, t2, gt, part, sa, sb, total;
-    __host__ __device__ Smem(int tph, int nap, int d_in, int d_out, int nstripe, bool bwd, bool ss) {
+    size_t zs, gos, gzs, w1, w2, cs, cas, cf, iab, t1, t2, gt, part, sa, sb, total;
+    __host__ __device__ Smem(int tph, int nap, int d_in, int d_out, int nstripe, bool bwd, bool ss, bool soft, bool pairs) {
         size_t o = 0;
         zs = o;   o = align16(o + sizeof(float) * d_in);
         gos = o;  o = align16(o + (bwd ? sizeof(float) * d_out : 0));
         gzs = o;  o = align16(o + (bwd ? sizeof(float) * d_in : 0));
         w1 = o;   o = align16(o + sizeof(float) * tph);
-        w2 = o;   o = align16(o + sizeof(float) * tph);
+        w2 = o;   o = align16(o + (soft ? sizeof(float) * tph : 0));   // HARD reads only the addressed cell: no w2
         cs = o;   o = align16(o + sizeof(int) * tph);
         cas = o;  o = align16(o + sizeof(int) * tph);
-        rc = o;   o = align16(o + (bwd ? sizeof(float) * tph : 0));
-        ra = o;   o = align16(o + (bwd ? sizeof(float) * tph : 0));
         cf = o;   o = align16(o + (bwd ? sizeof(float) * tph : 0));    // m sign(u*) (-dU/dmu): the margin-gradient coefficient
-        ia = o;   o = align16(o + (bwd ? sizeof(int) * tph : 0));      // anchor coordinates of the j* pair
-        ib = o;   o = align16(o + (bwd ? sizeof(int) * tph : 0));
+        iab = o;  o = align16(o + (bwd ? sizeof(int) * tph : 0));      // anchor coordinates of the j* pair, int16 | int16 << 16
         t1 = o;   o = align16(o + (bwd && ss ? sizeof(float) * tph : 0));    // softsign: m dU/dT_s
         t2 = o;   o = align16(o + (bwd && ss ? sizeof(float) * tph : 0));    // softsign: m dU/dT_sel
         gt = o;   o = align16(o + (bwd && ss ? sizeof(float) * 2 : 0));      // softsign: this CTA's [dT_s, dT_sel]
         part = o; o = align16(o + (bwd ? 0 : sizeof(float) * nstripe * d_out));
         sa = o;   o = align16(o + sizeof(int16_t) * tph * nap);
-        sb = o;   o = align16(o + sizeof(int16_t) * tph * nap);
+        sb = o;   o = align16(o + (pairs ? sizeof(int16_t) * tph * nap : 0));
         total = o;
     }
 };
@@ -148,7 +148,7 @@ __device__ inline void atomic_add_vec(float* dst, const float (&v)[VEC], bool ve
 template <int MODE, bool SS>
 __device__ inline void address_table(const Params& p, int g, int b, int t, const float* zs, const int16_t* sa,
                                      const int16_t* sb, int* cs, int* cas, float* w1, float* w2,
-                                     float* cf, int* ia, int* ib, float* t1, float* t2) {
+                                     float* cf, int* iab, float* t1, float* t2) {
     const int nap = p.nap;
     float mstar = INFINITY, ustar = 0.f;
     int c = 0, jstar = 0;
@@ -186,15 +186,13 @@ __device__ inline void address_table(const Params& p, int g, int b, int t, const
         w2[t] = mk * U;
     } else {
         w1[t] = mk;
-        w2[t] = 0.f;
     }
     if (cf) {
         const float sgn = float((ustar > 0.f) - (ustar < 0.f));   // d|u|/du = sign(u), 0 at 0
         if constexpr (SS) cf[t] = mk * sgn * ndU;
         else { const float q = 1.f + mstar; cf[t] = mk * 0.5f * sgn / (q * q); }   // the rational order, unchanged
         const int i = t * nap + jstar;
-        ia[t] = sa[i];
-        ib[t] = sb ? sb[i] : -1;
+        iab[t] = (int(uint16_t(sa[i]))) | (int(sb ? sb[i] : int16_t(-1)) << 16);
         if constexpr (SS) {
             t1[t] = mk * s * 2.f * mstar / (tl * den * den);
             t2[t] = mk * s * 2.f * rho / (tl * tl);
@@ -208,7 +206,7 @@ __device__ __forceinline__ void manifesto_fwd_body(const Params& p, float* __res
     extern __shared__ __align__(16) unsigned char smem_raw[];
     const int nchunk = p.d_out / VEC;
     const int nstripe = blockDim.x / nchunk;
-    const Smem L(p.tph, p.nap, p.d_in, p.d_out, nstripe, false, SS);
+    const Smem L(p.tph, p.nap, p.d_in, p.d_out, nstripe, false, SS, MODE == SOFT, p.anc_b != nullptr);
     float* zs = reinterpret_cast<float*>(smem_raw + L.zs);
     float* w1 = reinterpret_cast<float*>(smem_raw + L.w1);
     float* w2 = reinterpret_cast<float*>(smem_raw + L.w2);
@@ -235,7 +233,7 @@ __device__ __forceinline__ void manifesto_fwd_body(const Params& p, float* __res
         for (int i = tid; i < p.d_in; i += bd) zs[i] = load_z(p, row * p.d_in + i);
         __syncthreads();
         for (int t = tid; t < p.tph; t += bd)
-            address_table<MODE, SS>(p, g, b, t, zs, sa, sb, cs, cas, w1, w2, nullptr, nullptr, nullptr, nullptr, nullptr);
+            address_table<MODE, SS>(p, g, b, t, zs, sa, sb, cs, cas, w1, w2, nullptr, nullptr, nullptr, nullptr);
         __syncthreads();
         if (stripe < nstripe) {
             float acc[VEC] = {};
@@ -275,8 +273,15 @@ __device__ __forceinline__ void manifesto_bwd_body(const Params& p, const float*
                                                    bool vec_atomics) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     const int nchunk = p.d_out / VEC;
-    const int nstripe = blockDim.x / nchunk;
-    const Smem L(p.tph, p.nap, p.d_in, p.d_out, nstripe, true, SS);
+    // Lanes per table row: a power of two, <= 32, such that each lane covers at most CHUNKS_PER_LANE of the row's nchunk
+    // vector chunks (4 lanes x 3 chunks for d_out = 48 at VEC 4). Few lanes per row keep the per-table instruction
+    // count (the loop is issue-bound: a warp's lanes that do not own a chunk still issue) low, and 4 lanes x 16 B are
+    // still a 64 B contiguous run per request for the scatters.
+    int lpt = 1;
+    while (lpt * CHUNKS_PER_LANE < nchunk && lpt < 32) lpt <<= 1;
+    const int nstripe = blockDim.x / lpt;                 // table groups in flight
+    const int niter = (p.tph + nstripe - 1) / nstripe;
+    const Smem L(p.tph, p.nap, p.d_in, p.d_out, nstripe, true, SS, MODE == SOFT, p.anc_b != nullptr);
     float* zs = reinterpret_cast<float*>(smem_raw + L.zs);
     float* gos = reinterpret_cast<float*>(smem_raw + L.gos);
     float* gzs = reinterpret_cast<float*>(smem_raw + L.gzs);
@@ -284,11 +289,8 @@ __device__ __forceinline__ void manifesto_bwd_body(const Params& p, const float*
     float* w2 = reinterpret_cast<float*>(smem_raw + L.w2);
     int* cs = reinterpret_cast<int*>(smem_raw + L.cs);
     int* cas = reinterpret_cast<int*>(smem_raw + L.cas);
-    float* rc = reinterpret_cast<float*>(smem_raw + L.rc);
-    float* ra = reinterpret_cast<float*>(smem_raw + L.ra);
     float* cf = reinterpret_cast<float*>(smem_raw + L.cf);
-    int* ia = reinterpret_cast<int*>(smem_raw + L.ia);
-    int* ib = reinterpret_cast<int*>(smem_raw + L.ib);
+    int* iab = reinterpret_cast<int*>(smem_raw + L.iab);
     float* t1 = reinterpret_cast<float*>(smem_raw + L.t1);
     float* t2 = reinterpret_cast<float*>(smem_raw + L.t2);
     float* gt = reinterpret_cast<float*>(smem_raw + L.gt);
@@ -314,7 +316,8 @@ __device__ __forceinline__ void manifesto_bwd_body(const Params& p, const float*
     if constexpr (SS) {
         if (tid < 2) gt[tid] = 0.f;                       // ordered before first use by the row loop's barriers
     }
-    const int stripe = tid / nchunk, chunk = tid % nchunk;
+    const int stripe = tid / lpt, lane = tid % lpt;
+    float gt0 = 0.f, gt1 = 0.f;                           // softsign: this thread's temperature-gradient partial sums
 
     for (int r = 0; r < p.rows_per_cta; ++r) {
         const int b = b0 + r;
@@ -324,50 +327,88 @@ __device__ __forceinline__ void manifesto_bwd_body(const Params& p, const float*
         for (int i = tid; i < p.d_out; i += bd) gos[i] = go[row * p.d_out + i];
         __syncthreads();
         for (int t = tid; t < p.tph; t += bd) {
-            address_table<MODE, SS>(p, g, b, t, zs, sa, sb, cs, cas, w1, w2, cf, ia, ib, t1, t2);
-            rc[t] = 0.f;
-            ra[t] = 0.f;
+            address_table<MODE, SS>(p, g, b, t, zs, sa, sb, cs, cas, w1, w2, cf, iab, t1, t2);
         }
         __syncthreads();
         // Phase B: weight-gradient scatter and the dot products W[c] . go, W[c'] . go (both modes need both: the
-        // margin gradient is (W[c] - W[c']) . go). A dropped table (m = 0) contributes nothing and is skipped.
-        if (stripe < nstripe) {
-            float gv[VEC];
+        // margin gradient is (W[c] - W[c']) . go). `lpt` consecutive lanes (a power of two, a divisor of the warp,
+        // >= the chunks of one row; 16 for d_out = 48 at VEC 4) cover one table row; the dots are summed over them
+        // by warp shuffles (no shared-memory atomics) and the group's first lane turns them straight into the
+        // margin gradient of the table's j* pair (shared-memory atomics into gzs) and the temperature gradients.
+        // A dropped table (m = 0) contributes nothing and skips its memory traffic; the loop trip count is the same
+        // for every lane (the shuffles need the whole warp).
+        {
+            // U tables per lane group in flight: their row loads are issued together before any of the scatters (a
+            // scatter may alias the table as far as the compiler knows, so it would not hoist the next table's loads
+            // above it; one dependent global load per table was the loop's latency).
+            constexpr int U = 4;
+            for (int it0 = 0; it0 < niter; it0 += U) {
+                float wtv[U], wt2v[U], cfv[U], dot[U], dot2[U];
+                int tv[U], b1[U], b2[U];
+                bool act[U];
 #pragma unroll
-            for (int k = 0; k < VEC; ++k) gv[k] = gos[chunk * VEC + k];
-            for (int t = stripe; t < p.tph; t += nstripe) {
-                if (cf[t] == 0.f && w1[t] == 0.f) continue;   // dropped (or no gradient at all for this table)
-                float v[VEC], d[VEC];
-                const size_t off = (size_t)cs[t] * p.d_out + chunk * VEC;
-                load_vec<VEC>(table<T>(p) + off, v);
-                float dot = 0.f;
-#pragma unroll
-                for (int k = 0; k < VEC; ++k) { dot = fmaf(v[k], gv[k], dot); d[k] = w1[t] * gv[k]; }
-                if (w1[t] != 0.f) atomic_add_vec<VEC>(gW + off, d, vec_atomics);
-                const size_t off2 = (size_t)cas[t] * p.d_out + chunk * VEC;
-                load_vec<VEC>(table<T>(p) + off2, v);
-                float dot2 = 0.f;
-#pragma unroll
-                for (int k = 0; k < VEC; ++k) { dot2 = fmaf(v[k], gv[k], dot2); d[k] = w2[t] * gv[k]; }
-                if constexpr (MODE == SOFT) {
-                    if (w2[t] != 0.f) atomic_add_vec<VEC>(gW + off2, d, vec_atomics);
+                for (int u = 0; u < U; ++u) {
+                    const int it = it0 + u;
+                    const int t = stripe + it * nstripe;
+                    const bool valid = it < niter && t < p.tph;
+                    tv[u] = valid ? t : -1;
+                    wtv[u] = 0.f; cfv[u] = 0.f; wt2v[u] = 0.f; dot[u] = 0.f; dot2[u] = 0.f; b1[u] = 0; b2[u] = 0;
+                    if (valid) {
+                        wtv[u] = w1[t]; cfv[u] = cf[t];
+                        if constexpr (MODE == SOFT) wt2v[u] = w2[t];
+                        b1[u] = cs[t] * p.d_out; b2[u] = cas[t] * p.d_out;
+                    }
+                    act[u] = valid && (cfv[u] != 0.f || wtv[u] != 0.f);   // dropped (or no gradient at all): no traffic
                 }
-                atomicAdd(&rc[t], dot);
-                atomicAdd(&ra[t], dot2);
-            }
-        }
-        __syncthreads();
-        // Phase C: the j* margin gradient of each table into the z row; softsign: the temperature gradients.
-        for (int t = tid; t < p.tph; t += bd) {
-            const float gu = cf[t] * (rc[t] - ra[t]);
-            if (gu != 0.f) {
-                atomicAdd(&gzs[ia[t]], gu);
-                if (ib[t] >= 0) atomicAdd(&gzs[ib[t]], -gu);
-            }
-            if constexpr (SS) {
-                const float dv = ra[t] - rc[t];               // (W[c'] - W[c]) . go
-                atomicAdd(&gt[0], t1[t] * dv);
-                atomicAdd(&gt[1], t2[t] * dv);
+                for (int ch = lane; ch < nchunk; ch += lpt) {
+                    float gv[VEC], v1[U][VEC], v2[U][VEC];
+#pragma unroll
+                    for (int k = 0; k < VEC; ++k) gv[k] = gos[ch * VEC + k];
+#pragma unroll
+                    for (int u = 0; u < U; ++u) {
+                        if (act[u]) {
+                            load_vec<VEC>(table<T>(p) + (size_t)b1[u] + ch * VEC, v1[u]);
+                            load_vec<VEC>(table<T>(p) + (size_t)b2[u] + ch * VEC, v2[u]);
+                        }
+                    }
+#pragma unroll
+                    for (int u = 0; u < U; ++u) {
+                        if (act[u]) {
+                            float d[VEC];
+#pragma unroll
+                            for (int k = 0; k < VEC; ++k) { dot[u] = fmaf(v1[u][k], gv[k], dot[u]); d[k] = wtv[u] * gv[k]; }
+                            if (wtv[u] != 0.f) atomic_add_vec<VEC>(gW + (size_t)b1[u] + ch * VEC, d, vec_atomics);
+#pragma unroll
+                            for (int k = 0; k < VEC; ++k) dot2[u] = fmaf(v2[u][k], gv[k], dot2[u]);
+                            if constexpr (MODE == SOFT) {
+#pragma unroll
+                                for (int k = 0; k < VEC; ++k) d[k] = wt2v[u] * gv[k];
+                                if (wt2v[u] != 0.f) atomic_add_vec<VEC>(gW + (size_t)b2[u] + ch * VEC, d, vec_atomics);
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int u = 0; u < U; ++u) {
+                    for (int o = lpt >> 1; o > 0; o >>= 1) {
+                        dot[u] += __shfl_xor_sync(0xffffffffu, dot[u], o);
+                        dot2[u] += __shfl_xor_sync(0xffffffffu, dot2[u], o);
+                    }
+                    if (tv[u] >= 0 && lane == 0) {
+                        const int t = tv[u];
+                        const float gu = cfv[u] * (dot[u] - dot2[u]);
+                        if (gu != 0.f) {
+                            const int ab = iab[t];
+                            atomicAdd(&gzs[ab & 0xffff], gu);
+                            if (ab >= 0) atomicAdd(&gzs[ab >> 16], -gu);    // ib = -1 (single anchors): high half negative
+                        }
+                        if constexpr (SS) {
+                            const float dv = dot2[u] - dot[u];              // (W[c'] - W[c]) . go
+                            gt0 += t1[t] * dv;
+                            gt1 += t2[t] * dv;
+                        }
+                    }
+                }
             }
         }
         __syncthreads();
@@ -378,7 +419,10 @@ __device__ __forceinline__ void manifesto_bwd_body(const Params& p, const float*
         __syncthreads();
     }
     if constexpr (SS) {
-        if (tid < 2) atomicAdd(&gtemps[tid], gt[tid]);    // after the last row's barrier: this CTA's sum
+        atomicAdd(&gt[0], gt0);                           // per-thread partials -> this CTA's sum (shared memory)
+        atomicAdd(&gt[1], gt1);
+        __syncthreads();
+        if (tid < 2) atomicAdd(&gtemps[tid], gt[tid]);    // one global atomic each per CTA
     }
 }
 
@@ -489,7 +533,7 @@ torch::Tensor manifesto_fwd(torch::Tensor z, torch::Tensor anc_a, c10::optional<
     if (p.B == 0) return out;
     const int nstripe = threads / (p.d_out / vec);
     const bool ss = p.temps != nullptr;
-    const Smem L(p.tph, p.nap, p.d_in, p.d_out, nstripe, false, ss);
+    const Smem L(p.tph, p.nap, p.d_in, p.d_out, nstripe, false, ss, mode == SOFT, p.anc_b != nullptr);
     const int64_t grid = (int64_t)p.G * ((p.B + rows_per_cta - 1) / rows_per_cta);
     TORCH_CHECK(grid <= INT32_MAX, "grid too large");
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -528,7 +572,7 @@ std::vector<torch::Tensor> manifesto_bwd(torch::Tensor go, torch::Tensor z, torc
     if (p.B == 0) return {gW, gz, gtemps};
     const int nstripe = threads / (p.d_out / vec);
     const bool ss = p.temps != nullptr;
-    const Smem L(p.tph, p.nap, p.d_in, p.d_out, nstripe, true, ss);
+    const Smem L(p.tph, p.nap, p.d_in, p.d_out, nstripe, true, ss, mode == SOFT, p.anc_b != nullptr);
     const int64_t grid = (int64_t)p.G * ((p.B + rows_per_cta - 1) / rows_per_cta);
     TORCH_CHECK(grid <= INT32_MAX, "grid too large");
     auto stream = at::cuda::getCurrentCUDAStream();
