@@ -308,7 +308,8 @@ def test_auto_threads_grow_with_tph_and_keep_the_small_geometry():
     small = auto_threads(32, 4, 48, 64, 8, 384, bwd=True)
     mid = auto_threads(32, 4, 48, 256, 4, 384, bwd=True)
     big = auto_threads(32, 4, 48, 1024, 4, 384, bwd=True)
-    assert small == 64 <= mid <= big and big > 64
+    # (the H100 keeps 64 for the small geometry; the 5090's ~100 KiB shared memory per SM also lets it pick 128 there)
+    assert 64 <= small <= 128 and small <= mid <= big and big > 64
     assert CudaKnobs(fwd_threads=64, bwd_threads=64).bwd_threads == 64              # explicit values are kept
 
 
