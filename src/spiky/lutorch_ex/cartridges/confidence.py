@@ -67,6 +67,7 @@ MARGIN_FNS = {
     "relu2": _relu2,
     "silu": F.silu,
     "gelu": lambda u: F.gelu(u, approximate="none"),
+    "square": lambda u: u * u,
 }
 
 
@@ -95,7 +96,7 @@ class ConfidenceLUT(ReferenceForward, ConfidenceBase):
         if self.score_gate == "sigmoid":
             beta = self.confidence_log_beta.to(u.dtype).exp()
             gamma = self.confidence_log_gamma.to(u.dtype).exp()
-            ls = F.logsigmoid(beta * u.abs())                 # the gate always sees |u_j|, whatever m is
+            ls = F.logsigmoid(beta * (mu if self.margin_fn == "square" else u.abs()))   # the gate sees |u_j| (m = u_j^2 for "square")
             if self.gate_bits == "positive":
                 ls = ls * (mu > 0)
             A = A * torch.exp(gamma * ls.sum(dim=-1))

@@ -265,10 +265,10 @@ def test_deployed_read_of_an_empty_score_is_zero(built_extensions, mf, n):
 SPEC = LUTSpec(h_in=2, h_out=2, tph=3, nap=3, d_in=5, d_out=4)
 
 
-@pytest.mark.parametrize("mf", ["silu", "gelu"])
+@pytest.mark.parametrize("mf", ["silu", "gelu", "square"])
 @pytest.mark.parametrize("cls", [QuantisedConfidenceLUT, FusedQuantisedConfidenceLUT])
 def test_signed_margin_functions_are_rejected(cls, mf):
-    with pytest.raises(ValueError, match="no sign|margin_fn"):
+    with pytest.raises(ValueError, match="no sign|not modelled|margin_fn"):
         cls(SPEC, read_top_n=1, margin_fn=mf)
 
 

@@ -20,7 +20,7 @@ from .manifesto_base import ManifestoLUT
 
 
 #: The score's options, first value of each = the default. See :class:`ConfidenceBase`.
-MARGIN_FN_VALUES: Tuple[str, ...] = ("abs", "relu", "relu2", "silu", "gelu")
+MARGIN_FN_VALUES: Tuple[str, ...] = ("abs", "relu", "relu2", "silu", "gelu", "square")
 MARGIN_NORM_VALUES: Tuple[str, ...] = ("none", "popcount", "nap")
 SCORE_GATE_VALUES: Tuple[str, ...] = ("sigmoid", "none")
 GATE_BITS_VALUES: Tuple[str, ...] = ("all", "positive")
@@ -40,7 +40,8 @@ class ConfidenceBase(ManifestoLUT):
         read_top_n: required, no default: 1 (single scored cell) or 2 (two-cell τ-blend). Every
             construction states the read width.
         margin_fn: the margin function m applied to the signed probe value u: ``"abs"`` (default, |u|), ``"relu"``,
-            ``"relu2"`` (max(u,0)²), ``"silu"``, ``"gelu"`` (exact erf form). All have m(0) = 0.
+            ``"relu2"`` (max(u,0)²), ``"silu"``, ``"gelu"`` (exact erf form), ``"square"`` (u²; its gate sees m = u²,
+            i.e. logσ(β·u²), unlike the other functions whose gate sees |u|). All have m(0) = 0.
         margin_norm: the normalisation D of the margin sum: ``"none"`` (default, D = 1), ``"popcount"``
             (D = max(#{j : m(u_j) > 0}, 1)) or ``"nap"`` (D = nap).
         score_gate: ``"sigmoid"`` (default; G = exp(γ Σ logσ(β|u_j|)), learned β, γ) or ``"none"`` (G = 1; no β, γ are

@@ -25,7 +25,7 @@ from spiky.lutorch_ex import ConfidenceLUT, LUTSpec, QuantisedConfidenceLUT
 from spiky.lutorch_ex.cartridges.confidence import MARGIN_FNS
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-MARGIN_FN = ("abs", "relu", "relu2", "silu", "gelu")
+MARGIN_FN = ("abs", "relu", "relu2", "silu", "gelu", "square")
 MARGIN_NORM = ("none", "popcount", "nap")
 #: (score_gate, gate_bits) -- gate_bits exists only with the sigmoid gate.
 GATES = (("sigmoid", "all"), ("sigmoid", "positive"), ("none", None))
@@ -37,7 +37,7 @@ def gate_kw(score_gate, gate_bits):
 
 
 def all_options():
-    """Every valid (margin_fn, margin_norm, score_gate, gate_bits) as constructor kwargs: 5 x 3 x 3 = 45."""
+    """Every valid (margin_fn, margin_norm, score_gate, gate_bits) as constructor kwargs: 6 x 3 x 3 = 54."""
     for mf, nm, (sg, gb) in itertools.product(MARGIN_FN, MARGIN_NORM, GATES):
         yield dict(margin_fn=mf, margin_norm=nm, **gate_kw(sg, gb))
 
@@ -146,14 +146,14 @@ def _score_oracle(u, mf, nm, sg, gb, beta, gamma):
     """The spec's formulas, written independently of the class (float64)."""
     u = u.double()
     m = {"abs": u.abs(), "relu": u.clamp_min(0), "relu2": u.clamp_min(0) ** 2, "silu": u * torch.sigmoid(u),
-         "gelu": u * 0.5 * (1 + torch.erf(u / 2 ** 0.5))}[mf]
+         "gelu": u * 0.5 * (1 + torch.erf(u / 2 ** 0.5)), "square": u * u}[mf]
     pos = (m > 0)
     D = {"none": torch.ones_like(m[..., 0]), "popcount": pos.sum(-1).clamp_min(1).double(),
          "nap": torch.full_like(m[..., 0], u.shape[-1])}[nm]
     A = m.sum(-1) / D
     if sg == "none":
         return A
-    ls = torch.log(torch.sigmoid(beta * u.abs()))
+    ls = torch.log(torch.sigmoid(beta * (m if mf == "square" else u.abs())))   # square: the gate sees m = u^2
     if gb == "positive":
         ls = ls * pos
     return A * torch.exp(gamma * ls.sum(-1))
@@ -183,19 +183,20 @@ def test_score_value_and_gradient_follow_the_spec(opts):
     ud = u.detach()
     mp = {"abs": torch.sign(ud), "relu": (ud > 0).double(), "relu2": 2 * ud.clamp_min(0),
           "silu": torch.sigmoid(ud) * (1 + ud * (1 - torch.sigmoid(ud))),
-          "gelu": 0.5 * (1 + torch.erf(ud / 2 ** 0.5)) + ud * torch.exp(-ud ** 2 / 2) / (2 * torch.pi) ** 0.5}[mf]
+          "gelu": 0.5 * (1 + torch.erf(ud / 2 ** 0.5)) + ud * torch.exp(-ud ** 2 / 2) / (2 * torch.pi) ** 0.5, "square": 2 * ud}[mf]
     mv = {"abs": ud.abs(), "relu": ud.clamp_min(0), "relu2": ud.clamp_min(0) ** 2, "silu": ud * torch.sigmoid(ud),
-          "gelu": ud * 0.5 * (1 + torch.erf(ud / 2 ** 0.5))}[mf]
+          "gelu": ud * 0.5 * (1 + torch.erf(ud / 2 ** 0.5)), "square": ud * ud}[mf]
     pos = mv > 0
     D = {"none": torch.ones_like(mv[..., :1]), "popcount": pos.sum(-1, keepdim=True).clamp_min(1).double(),
          "nap": torch.full_like(mv[..., :1], nap)}[nm]
     A = (mv.sum(-1, keepdim=True)) / D
     closed = mp / D
     if sg == "sigmoid":
-        ls = torch.log(torch.sigmoid(beta * ud.abs()))
+        q, dq = (ud * ud, 2 * ud) if mf == "square" else (ud.abs(), torch.sign(ud))   # the gate's argument and d q / d u
+        ls = torch.log(torch.sigmoid(beta * q))
         inS = pos if gb == "positive" else torch.ones_like(pos)
         G = torch.exp(gamma * (ls * inS).sum(-1, keepdim=True))
-        closed = G * mp / D + A * G * gamma * beta * (1 - torch.sigmoid(beta * ud.abs())) * torch.sign(ud) * inS
+        closed = G * mp / D + A * G * gamma * beta * (1 - torch.sigmoid(beta * q)) * dq * inS
     torch.testing.assert_close(gu, closed, rtol=1e-10, atol=1e-12)
 
 
@@ -206,7 +207,7 @@ def test_margin_functions_vanish_at_zero_with_the_spec_derivative(mf):
     y = f(z)
     assert y.item() == 0.0
     (gz,) = torch.autograd.grad(y, z)
-    expected = {"abs": 0.0, "relu": 0.0, "relu2": 0.0, "silu": 0.5, "gelu": 0.5}[mf]    # m'(0): sgn(0)=0, relu'(0)=0
+    expected = {"abs": 0.0, "relu": 0.0, "relu2": 0.0, "silu": 0.5, "gelu": 0.5, "square": 0.0}[mf]    # m'(0): sgn(0)=0, relu'(0)=0
     assert gz.item() == expected
 
 
@@ -477,8 +478,8 @@ def test_sum_abs_margins_checkpoint_loads_into_gate_none():
         ConfidenceLUT(SPEC, read_top_n=1, score_mode="sum_abs_margins", beta_init=2.0)
 
 
-@pytest.mark.parametrize("mf", ["silu", "gelu"])
+@pytest.mark.parametrize("mf", ["silu", "gelu", "square"])
 def test_quantised_class_rejects_signed_margin_functions(mf):
     """p2_int8 rounds the score to a power of two and has no sign for a negative score."""
-    with pytest.raises(ValueError, match="silu|gelu|margin_fn"):
+    with pytest.raises(ValueError, match="silu|gelu|square|margin_fn"):
         QuantisedConfidenceLUT(SPEC, read_top_n=1, margin_fn=mf)

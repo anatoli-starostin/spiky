@@ -39,7 +39,7 @@
 //   s = A * G,  A = (sum_j m(u_j)) / D,  G = exp(gamma * sum_{j in S} logsigmoid(beta |u_j|))  (1 without the gate)
 // MF: margin function m (applied to the SIGNED u); NM: D = 1 / max(#{m>0}, 1) / nap; GT: no gate, sigmoid gate over all
 // probes, sigmoid gate over the probes with m(u_j) > 0 only.
-enum MarginFn { MF_ABS = 0, MF_RELU = 1, MF_RELU2 = 2, MF_SILU = 3, MF_GELU = 4 };
+enum MarginFn { MF_ABS = 0, MF_RELU = 1, MF_RELU2 = 2, MF_SILU = 3, MF_GELU = 4, MF_SQUARE = 5 };
 enum MarginNorm { NM_NONE = 0, NM_POPCOUNT = 1, NM_NAP = 2 };
 enum ScoreGate { GT_NONE = 0, GT_ALL = 1, GT_POS = 2 };
 #ifndef CONF_MF
@@ -62,12 +62,14 @@ template <int MF> __device__ inline float margin_fn(float u, float a) {   // a =
     else if constexpr (MF == MF_RELU) return fmaxf(u, 0.f);
     else if constexpr (MF == MF_RELU2) { const float r = fmaxf(u, 0.f); return r * r; }
     else if constexpr (MF == MF_SILU) return u / (1.f + expf(-u));
+    else if constexpr (MF == MF_SQUARE) return u * u;
     else return 0.5f * u * (1.f + erff(u * 0.70710678118654752f));            // exact (erf) GELU
 }
 template <int MF> __device__ inline float margin_grad(float u) {
     if constexpr (MF == MF_ABS) return float((u > 0.f) - (u < 0.f));
     else if constexpr (MF == MF_RELU) return u > 0.f ? 1.f : 0.f;
     else if constexpr (MF == MF_RELU2) return 2.f * fmaxf(u, 0.f);
+    else if constexpr (MF == MF_SQUARE) return 2.f * u;
     else if constexpr (MF == MF_SILU) { const float sg = 1.f / (1.f + expf(-u)); return sg * (1.f + u * (1.f - sg)); }
     else {
         const float cdf = 0.5f * (1.f + erff(u * 0.70710678118654752f));
@@ -198,15 +200,16 @@ __device__ inline TableAcc<MF, NM, GT> reduce_table(int nap, int t, const float*
             r.c |= int(u > 0.f) << (nap - 1 - j);
             const float a = fabsf(u);
             const float mj = margin_fn<MF>(u, a);
+            const float q = (MF == MF_SQUARE) ? mj : a;      // what the gate's sigmoid sees: |u|, or m = u^2 for MF_SQUARE
             r.M += mj;
             if constexpr (NM == NM_POPCOUNT && MF != MF_RELU) r.k += (mj > 0.f);
             if constexpr (GT == GT_ALL) {
-                r.L += log_sigmoid(beta * a);
-                if constexpr (BWD) r.sig_m += a / (1.f + expf(beta * a));            // sigma(-beta a) * a
+                r.L += log_sigmoid(beta * q);
+                if constexpr (BWD) r.sig_m += q / (1.f + expf(beta * q));            // sigma(-beta q) * q
             } else if constexpr (GT == GT_POS) {
                 if (mj > 0.f) {
-                    r.L += log_sigmoid(beta * a);
-                    if constexpr (BWD) r.sig_m += a / (1.f + expf(beta * a));
+                    r.L += log_sigmoid(beta * q);
+                    if constexpr (BWD) r.sig_m += q / (1.f + expf(beta * q));
                 }
             }
             if (a < r.mstar) { r.mstar = a; r.jstar = j; }      // first minimum, as torch.min
@@ -451,19 +454,20 @@ __global__ void confidence_bwd_kernel(Params p, const float* __restrict__ go, fl
                     const float u = us[i];
                     const float a = fabsf(u);
                     const float sgn = float((u > 0.f) - (u < 0.f));        // d|u|/du, 0 at 0
+                    const float q = (MF == MF_SQUARE) ? u * u : a;         // the gate's argument (MF_SQUARE: m = u^2)
+                    const float gq = (MF == MF_SQUARE) ? 2.f * u : sgn;    // dq/du
                     // gate term, over the gate's probes only: gamma beta (1 - sigma(beta |u_j|)) * (A G) * sgn(u_j)
                     float gate = 0.f;
-                    if constexpr (GT == GT_ALL) gate = gsg * beta / (1.f + expf(beta * a));
-                    else if constexpr (GT == GT_POS) gate = margin_fn<MF>(u, a) > 0.f ? gsg * beta / (1.f + expf(beta * a)) : 0.f;
+                    if constexpr (GT == GT_ALL) gate = gsg * beta / (1.f + expf(beta * q));
+                    else if constexpr (GT == GT_POS) gate = margin_fn<MF>(u, a) > 0.f ? gsg * beta / (1.f + expf(beta * q)) : 0.f;
                     float gu;
                     if constexpr (MF == MF_ABS) {                  // m'(u) = sgn(u): one factor, the original expression
                         float gm = gA + gate;
                         if (j == jstar) gm += dv_dm;
                         gu = gm * sgn;
                     } else {
-                        float gm = gate;
-                        if (j == jstar) gm += dv_dm;
-                        gu = gA * margin_grad<MF>(u) + gm * sgn;
+                        gu = gA * margin_grad<MF>(u) + gate * gq;
+                        if (j == jstar) gu += dv_dm * sgn;
                     }
                     atomicAdd(&gzs[sa[i]], gu);
                     if (sb) atomicAdd(&gzs[sb[i]], -gu);

@@ -62,13 +62,13 @@ class QuantisedScaffold:
     forward): the p2_int8 config, the fake-quant tables, the integer read and the deployment export."""
 
     #: margin functions p2_int8 accepts: it rounds the score to a power of two, which has no sign for a negative score
-    #: (silu / gelu are negative for u < 0).
+    #: (silu / gelu are negative for u < 0; square is refused too: its gate sees u^2, which the integer read does not model).
     _QUANT_MARGIN_FNS = ("abs", "relu", "relu2")
 
     def _init_quant(self, quant_mode, quant_overrides):
         if self.margin_fn not in self._QUANT_MARGIN_FNS:
             raise ValueError(f"{type(self).__name__}: margin_fn={self.margin_fn!r} is not supported: p2_int8 rounds the "
-                             f"score to a power of two and has no sign for the negative scores of silu / gelu. "
+                             f"score to a power of two and has no sign for the negative scores of silu / gelu, and the squared margin's gate (logsigmoid(beta u^2)) is not modelled. "
                              f"Use one of {list(self._QUANT_MARGIN_FNS)}.")
         self._quant = _pow2.resolve_quant_config(quant_mode, quant_overrides)
         if self._quant is None:

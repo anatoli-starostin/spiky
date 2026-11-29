@@ -1,6 +1,6 @@
 """The ConfidenceLUT score options as training-config keys (read by train_multi.py).
 
-    lut_conf_margin_fn    "abs" (default) | "relu" | "relu2" | "silu" | "gelu"
+    lut_conf_margin_fn    "abs" (default) | "relu" | "relu2" | "silu" | "gelu" | "square" (u^2; its gate sees u^2)
     lut_conf_margin_norm  "none" (default) | "popcount" | "nap"
     lut_conf_score_gate   "sigmoid" (default) | "none"
     lut_conf_gate_bits    "all" (default) | "positive"      (only with lut_conf_score_gate = "sigmoid")

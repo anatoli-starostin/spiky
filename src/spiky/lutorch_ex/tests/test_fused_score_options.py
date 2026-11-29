@@ -115,6 +115,8 @@ COMPILE_CASES = [dict(margin_fn="abs", margin_norm="none", **gate_kw("sigmoid", 
                  dict(margin_fn="relu2", margin_norm="nap", **gate_kw("none", None)),
                  dict(margin_fn="silu", margin_norm="none", **gate_kw("sigmoid", "all")),
                  dict(margin_fn="gelu", margin_norm="popcount", **gate_kw("sigmoid", "positive")),
+                 dict(margin_fn="square", margin_norm="none", **gate_kw("sigmoid", "all")),
+                 dict(margin_fn="square", margin_norm="popcount", **gate_kw("sigmoid", "positive")),
                  dict(margin_fn="abs", margin_norm="nap", **gate_kw("none", None))]
 
 
@@ -324,9 +326,9 @@ def test_fused_score_gate_none_rejects_gate_arguments(bad_kw):
         FusedConfidenceLUT(SPEC, read_top_n=1, score_gate="none", **bad_kw)
 
 
-@pytest.mark.parametrize("mf", ["silu", "gelu"])
+@pytest.mark.parametrize("mf", ["silu", "gelu", "square"])
 def test_fused_quantised_rejects_signed_margin_functions(mf):
-    with pytest.raises(ValueError, match="silu|gelu|margin_fn"):
+    with pytest.raises(ValueError, match="silu|gelu|square|margin_fn"):
         FusedQuantisedConfidenceLUT(SPEC, read_top_n=1, margin_fn=mf)
 
 

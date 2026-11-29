@@ -8,7 +8,7 @@ RES=$RES_REPO/research/tally_transformer/results/series_conf_score_noproj_16k
 export PATH=$W/envs/cc-shim:$PATH
 export AWS_ACCESS_KEY_ID=$DEEPSPIKE_DATA_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY=$DEEPSPIKE_DATA_SECRET_ACCESS_KEY AWS_ENDPOINT_URL_S3=https://storage.eu-north1.nebius.cloud AWS_DEFAULT_REGION=eu-north1
 AWS=$W/envs/awscli/bin/aws
-RUNS="relu_nogate relu_gate sum_abs_margins relu_gate_positive relu_popcount_gate relu2_gate silu_gate gelu_gate"
+RUNS="relu_nogate relu_gate sum_abs_margins relu_gate_positive relu_popcount_gate relu2_gate silu_gate gelu_gate sq_margin_gate"
 mkdir -p $OUT_ROOT
 
 publish() {   # update the results README (+ commit/push, never fatal)
