@@ -40,7 +40,7 @@ for r in $RUNS; do
     S3=s3://deepspike-data/anatoly/tally_transformer/$name/ckpt/ckpt.pt
     if [ -n "$(timeout 120 $AWS s3 ls $S3 2>/dev/null)" ]; then echo "[chain] REFUSING to overwrite $S3"
     else
-      for t in 1 2; do timeout 1800 $AWS s3 cp -q $d/ckpt.pt $S3 && echo $S3 > $d/uploaded.txt && break; sleep 30; done
+      for t in 1 2; do timeout 1800 $AWS s3 cp --no-progress $d/ckpt.pt $S3 && echo $S3 > $d/uploaded.txt && break; sleep 30; done
       [ -f $d/uploaded.txt ] && echo "[chain] uploaded $S3" || echo "[chain] checkpoint upload FAILED for $name"
     fi
   fi
