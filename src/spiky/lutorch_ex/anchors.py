@@ -193,3 +193,36 @@ def canonical_full_coverage_singles(
         )
     dev = device or torch.device("cpu")
     return _sample_pool_indices(d_in, n_groups, tph, nap, seed=seed, device=dev)
+
+
+def global_even_coverage(
+    n_coords: int,
+    n_groups: int,
+    tph: int,
+    nap: int,
+    *,
+    pairs: bool = False,
+    seed: int,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Probe coordinates drawn from the WHOLE input vector (``probe_scope="global"`` of the ladder cartridge).
+
+    Unlike the per-group samplers above, one draw serves every group: the ``per * n_groups * tph * nap`` coordinate
+    slots (``per`` = 2 for pairs, 1 for singles) take the values of one tiled ``randperm(n_coords)`` (a single CPU
+    generator seeded ``seed``), so every coordinate is used about equally often across the layer; the slots are then
+    cut into tables of ``per * nap`` and repaired so that no table repeats a coordinate. With ``pairs`` the even slots
+    of a table are its ``a`` coordinates and the odd slots its ``b`` coordinates (no ``a < b`` ordering).
+
+    Returns ``(anchor_a, anchor_b)``, each ``[n_groups, tph, nap]`` long with entries in ``[0, n_coords)``
+    (``anchor_b`` is None for singles)."""
+    per = 2 if pairs else 1
+    if per * nap > n_coords:
+        raise ValueError(f"global_even_coverage: {per * nap} distinct coordinates per table exceed n_coords={n_coords}")
+    n_slots = per * n_groups * tph * nap
+    gen = torch.Generator().manual_seed(seed)
+    perm = torch.cat([torch.randperm(n_coords, generator=gen, device="cpu") for _ in range(-(-n_slots // n_coords))])[:n_slots]
+    tables = perm.view(n_groups * tph, per * nap).contiguous()
+    _repair_intra_table_duplicates(tables)
+    if pairs:
+        return (tables[:, 0::2].reshape(n_groups, tph, nap).contiguous(),
+                tables[:, 1::2].reshape(n_groups, tph, nap).contiguous())
+    return tables.view(n_groups, tph, nap).contiguous(), None
