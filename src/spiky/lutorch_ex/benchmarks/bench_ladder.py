@@ -4,7 +4,7 @@
                                                                                   # PYTHONPATH=src or spiky installed
 Options: ``--quick`` (fewer options and repetitions), ``--baseline-dir DIR`` (a directory holding the research
 ``pareto16`` package whose fused ladder kernel is timed as the baseline), ``--reference`` (also time the PyTorch
-LadderLUT at the training shape), ``--reps N``.
+LadderLUT, at B = 4,096: its embedding_bag backward fails at 16,384 x 512 tables), ``--reps N``.
 
 Geometry: the champion layer, ``LUTSpec(h_in=8, h_out=8, tph=64, nap=10, d_in=48, d_out=48, anchor_mode="single")``
 with global probes (8 x 64 = 512 tables of 1024 x 48 cells, 25.2 M table values), inputs ``x ~ N(0, 1)`` of shape
@@ -284,12 +284,6 @@ def main(argv=None):
                 keep=1.0 - opts.get("table_dropout_rate", 0.0))
             del c
             torch.cuda.empty_cache()
-        if a.reference and B == TRAIN_B[0]:
-            r = make_reference(dict(CH))
-            fwd, bwd, step, peak = train_timings(r, x32, max(2, reps // 5))
-            add("train", "reference", "champion (affine, drop 0.2)", B, fwd, bwd, step, peak)
-            del r
-            torch.cuda.empty_cache()
         del x32
 
     # ---- inference
@@ -317,6 +311,18 @@ def main(argv=None):
                 bytes_per_value=bpv)
             del dep, f
             torch.cuda.empty_cache()
+
+    # ---- the PyTorch reference, last (an embedding_bag backward failure at large B corrupts the CUDA context):
+    # B = 4,096; at 16,384 x 512 tables its backward exceeds PyTorch's embedding_bag size limit.
+    if a.reference:
+        print("reference (PyTorch LadderLUT, eager training forward):")
+        x = torch.randn(4096, 8, 48, device="cuda")
+        r = make_reference(dict(CH))
+        fwd, bwd, step, peak = train_timings(r, x, max(2, reps // 5))
+        add("train", "reference", "champion (affine, drop 0.2)", 4096, fwd, bwd, step, peak)
+        f = make_fused(dict(CH))
+        fwd, bwd, step, peak = train_timings(f, x, reps)
+        add("train", "fused", "champion (affine, drop 0.2)", 4096, fwd, bwd, step, peak)
 
     out = dict(header=head, rows=rows)
     with open(a.out + ".json", "w") as fh:

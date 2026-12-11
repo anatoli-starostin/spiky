@@ -34,8 +34,11 @@ or the other, not both. torch is capped at `<2.10` (developed and tested on 2.9.
   the same `state_dict` keys as its reference class.
 - **`DeployedQuantisedConfidenceLUT`**, the inference-only int8 form, runs a hand-written CUDA kernel for a CUDA
   input and the PyTorch definition for a CPU input.
+- The **ladder** cartridge (a continuous, piecewise-linear read of at most `nap` rows per table) has the same three
+  forms: `LadderLUT` (reference), `FusedLadderLUT` (fused) and `DeployedLadderLUT` (inference-only int8 / int4). Its
+  maths, options, kernels and numbers are in [`LADDER.md`](LADDER.md).
 
-The kernels live in three CUDA extensions (`cartridges/csrc/`), built with `torch.utils.cpp_extension` the first time
+The kernels live in four CUDA extensions (the ladder's is `lutorch_ex_ladder`) (`cartridges/csrc/`), built with `torch.utils.cpp_extension` the first time
 a class needs one. The build needs `setuptools`, `ninja` and the CUDA toolkit (`nvcc`). The `lutorch_ex_pow2_int8_read` extension, used by `FusedQuantisedConfidenceLUT` and
 `DeployedQuantisedConfidenceLUT`, is enabled only on sm_120 and sm_90 GPUs.
 
@@ -145,6 +148,10 @@ Confidence (`ConfidenceLUT`, `FusedConfidenceLUT`, `QuantisedConfidenceLUT`, `Fu
 | `quant_mode` | `"p2_int8"` | quantised classes only: the quantisation preset (`"p2_int8"` is the only one; report §6) |
 | `quant_overrides` | `None` | quantised classes only: may set `Q` (in `[0, 3]`), `L` (in `[1, 8]`) and `kmax`; the window `[kmax − L + 1, kmax]` must stay inside `[-3, 4]` |
 
+Ladder (`LadderLUT`, `FusedLadderLUT`): `probe_scope` (`"head"` or `"global"`), `table_affine`, `table_quant`
+(`None`, `"int8"`, `"int4"`), `quant_gran`, `step_shift_levels`, `step_shift_exp_max`, `prune_tau` and (fused only)
+`knobs` (`LadderKnobs`); see [`LADDER.md`](LADDER.md#options).
+
 ### The wrapper: `ProjectionMHL`
 
 ```python
@@ -201,6 +208,11 @@ Limits:
   is compiled.
 - The int8 format is the only one (`quant_mode="p2_int8"`).
 
+A ladder cartridge (`LadderLUT` / `FusedLadderLUT`) exports in the format `"ladder_q"`: its effective table (the
+per-table affine multiplier folded in) as int8 or packed int4 with per-(table, channel) or per-row scales, rebuilt as
+`DeployedLadderLUT` (CUDA kernel: `nap <= 16`, `d_out` a multiple of 4 up to 256, float32 / bfloat16 / float16 input;
+CPU: the torch definition). It folds nothing into `decompress`, so a wrapper without one exports too.
+
 ### Environment variables
 
 | variable | default | effect |
@@ -208,6 +220,7 @@ Limits:
 | `LUTORCH_EX_NO_COMPILE` | unset | `1` disables `torch.compile` (the reference forwards and `cell_tv()`) |
 | `LUTORCH_EX_MANI_CUDA_FWD_THREADS`, `_BWD_THREADS`, `_ROWS_PER_CTA`, `_VEC`, `_VEC_BF16`, `_VEC_ATOMICS` | `64`, `64`, `4`, `4`, `4`, `1` | the fused Manifesto kernels' launch configuration, for a `knobs` field left at `None` |
 | `LUTORCH_EX_CONF_CUDA_FWD_THREADS`, `_BWD_THREADS`, `_ROWS_PER_CTA`, `_VEC`, `_VEC_BF16`, `_VEC_ATOMICS` | `64`, `64`, `4`, `4`, `4`, `1` | the same for `FusedConfidenceLUT` |
+| `LUTORCH_EX_LADDER_CUDA_FWD_TEAMS`, `_FWD_SPLIT`, `_BWD_TEAMS`, `_BWD_CHUNKS`, `_BWD_MODE`, `_DEPLOY_TEAMS`, `_DEPLOY_SPLIT` | `8`, `0`, `32`, `0`, `0`, `8`, `0` | the ladder kernels' `LadderKnobs` (0 = chosen per call; see `cartridges/_fused_ladder_cuda.py`) |
 | `TORCH_EXTENSIONS_DIR` | `~/.cache/torch_extensions_lutorch_ex` | where the CUDA extensions are built and cached (set to the default when unset) |
 | `SPIKY_CXX_STD` | `c++20` | the C++ standard the extensions are compiled with |
 
@@ -243,9 +256,10 @@ directory, if it is read-only; without CUDA it skips the check and says so.
 ```text
 lutorch_ex/
 ├── README.md                                   this file
+├── LADDER.md                                   the ladder cartridge
 ├── __init__.py                                 the public API
 ├── addressing.py                               MSB-first sign-bit packing
-├── anchors.py                                  anchor sampling (pairs and singles), full coverage per group
+├── anchors.py                                  anchor sampling (pairs and singles), full coverage per group; global probes
 ├── deploy.py                                   export_deployment / load_deployment
 ├── deploy_registry.py                          format tag -> rebuilder registry
 ├── fp8.py                                      opt-in fp8 GEMMs for ProjectionMHL's projections
@@ -258,6 +272,7 @@ lutorch_ex/
 │   ├── bench.py                                timing harness for any cartridge (API and CLI)
 │   ├── bench_compare.py                        two snapshots of one machine -> comparison figures
 │   ├── bench_devices.py                        two snapshots of two devices -> comparison figures
+│   ├── bench_ladder.py                         the ladder cartridge's benchmark (LADDER.md)
 │   ├── bench_snapshot.py                       performance snapshot of every class, one fresh process per cell
 │   └── results_2026-10-15/                     H100 and RTX 5090 records, comparison figures (11 files)
 ├── cartridges/
@@ -269,15 +284,21 @@ lutorch_ex/
 │   ├── _fused_manifesto_cuda.py                FusedManifesto* glue for csrc/fused_manifesto.cu
 │   ├── _fused_ops.py                           the reference reads (embedding_bag)
 │   ├── _fused_quantised_cuda.py                Fused/DeployedQuantisedConfidenceLUT glue for csrc/pow2_int8_read.cu
+│   ├── _fused_ladder_cuda.py                   Fused/DeployedLadderLUT glue for csrc/ladder.cu, LadderKnobs
 │   ├── _fused_read.py                          ConfidenceLUT's compiled read (one autograd Function)
+│   ├── _ladder_math.py                         the ladder's maths (the torch definition)
 │   ├── _pow2.py                                the power-of-two int8 maths (the torch definition)
 │   ├── confidence.py                           ConfidenceLUT
 │   ├── confidence_base.py                      ConfidenceBase: the confidence family's parameters
+│   ├── deployed_ladder.py                      DeployedLadderLUT
 │   ├── deployed_quantised_confidence.py        DeployedQuantisedConfidenceLUT
 │   ├── fused_confidence.py                     FusedConfidenceLUT
+│   ├── fused_ladder.py                         FusedLadderLUT
 │   ├── fused_manifesto_hard.py                 FusedManifestoHardLUT
 │   ├── fused_manifesto_soft.py                 FusedManifestoSoftLUT
 │   ├── fused_quantised_confidence.py           FusedQuantisedConfidenceLUT
+│   ├── ladder.py                               LadderLUT
+│   ├── ladder_base.py                          LadderBase: the ladder family's options, parameters, deployment payload
 │   ├── manifesto_base.py                       ManifestoLUT: tables, anchors, addressing, routing, cell TV, table dropout
 │   ├── manifesto_hard.py                       ManifestoHardLUT
 │   ├── manifesto_soft.py                       ManifestoSoftLUT
@@ -288,8 +309,9 @@ lutorch_ex/
 │       ├── fused_confidence.cu                 FusedConfidenceLUT forward and backward kernels
 │       ├── fused_manifesto.cu                  FusedManifesto* forward and backward kernels
 │       ├── pow2_int8_read.cu                   FusedQuantisedConfidenceLUT and DeployedQuantisedConfidenceLUT kernels
+│       ├── ladder.cu                           the ladder kernels (training, deployment, prep, cell TV)
 │       └── pow2_scalars.cuh                    the per-table power-of-two integers (device code)
-└── tests/                                      pytest suite (36 files)
+└── tests/                                      pytest suite (40 files)
 ```
 
 ## Usage example

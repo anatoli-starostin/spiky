@@ -564,7 +564,8 @@ struct DP {
     const float* s;               // [G*tph, d_out] (tablecol) or [G*tph*K] (row)
 };
 
-// Four int8 / int4 values of chunk ch of a row (int8: one 32-bit load; int4: one 16-bit load, low nibble first).
+// Four int8 / int4 values of chunk ch of a row (int8: one 32-bit load; int4: one 16-bit load, low nibble first) as
+// integers (the shift path) ...
 template <int BITS>
 __device__ __forceinline__ int4 ld4q(const int8_t* row, int ch) {
     if (BITS == 8) {
@@ -575,10 +576,28 @@ __device__ __forceinline__ int4 ld4q(const int8_t* row, int ch) {
     return make_int4((x << 28) >> 28, (x << 24) >> 28, (x << 20) >> 28, (x << 16) >> 28);
 }
 
+// ... or as floats without the quarter-rate int-to-float conversion: the biased value (q + 128 for int8, q + 8 for
+// int4) goes into the mantissa of 2^23 (a byte permute / mask), and one subtraction removes 2^23 + bias. Exact.
+template <int BITS>
+__device__ __forceinline__ float4 ld4f(const int8_t* row, int ch) {
+    if (BITS == 8) {
+        const unsigned x = (unsigned)__ldg(reinterpret_cast<const int32_t*>(row) + ch) ^ 0x80808080u;
+        const float b = 8388736.f;                                   // 2^23 + 128
+        return make_float4(__uint_as_float(__byte_perm(x, 0x4B000000u, 0x7440)) - b,
+                           __uint_as_float(__byte_perm(x, 0x4B000000u, 0x7441)) - b,
+                           __uint_as_float(__byte_perm(x, 0x4B000000u, 0x7442)) - b,
+                           __uint_as_float(__byte_perm(x, 0x4B000000u, 0x7443)) - b);
+    }
+    const unsigned x = (unsigned)__ldg(reinterpret_cast<const unsigned short*>(row) + ch) ^ 0x8888u;
+    const float b = 8388616.f;                                       // 2^23 + 8
+    return make_float4(__uint_as_float(0x4B000000u | (x & 0xFu)) - b, __uint_as_float(0x4B000000u | ((x >> 4) & 0xFu)) - b,
+                       __uint_as_float(0x4B000000u | ((x >> 8) & 0xFu)) - b, __uint_as_float(0x4B000000u | (x >> 12)) - b);
+}
+
 // The inference read (row-major, like fwd_kernel) of the integer table. Per table and channel: with power-of-two step
 // weights an exact int32 sum of q << (e - e_lo) (the multiply is a shift), else the float sum of w q; then one multiply
 // by the (table, channel) scale (times 2^e_lo). With row scales the scale folds into each step's weight.
-template <typename ZT, int BITS, bool ROW, int CPL>
+template <typename ZT, int BITS, bool ROW, bool SHIFT, int CPL>
 __global__ void __launch_bounds__(256) deploy_kernel(LP p, DP dp, float* __restrict__ out, int split, int nrb) {
     extern __shared__ float sm[];
     const int lane = threadIdx.x & (TW - 1), team = threadIdx.x / TW, NT = blockDim.x / TW;
@@ -587,7 +606,7 @@ __global__ void __launch_bounds__(256) deploy_kernel(LP p, DP dp, float* __restr
     const int b = rb * rpc + rl;
     const int nap = p.nap, d_out = p.d_out, nch = d_out / 4;
     const size_t rowbytes = (size_t)d_out * BITS / 8;
-    const bool shift = p.shift_on && !ROW;
+    constexpr bool shift = SHIFT && !ROW;
     float* zs = sm;
     stage_z<ZT>(p.z, zs, (size_t)rb * rpc, rpc, p.B, p.D);
     float acc[CPL][4];
@@ -626,12 +645,13 @@ __global__ void __launch_bounds__(256) deploy_kernel(LP p, DP dp, float* __restr
                 for (int i = 0; i < CPL; ++i) {
                     const int ch = lane + TW * i;
                     if (ch < nch) {
-                        const int4 qi = ld4q<BITS>(row, ch);
                         if (shift) {
+                            const int4 qi = ld4q<BITS>(row, ch);
                             ti[i][0] += qi.x << es; ti[i][1] += qi.y << es; ti[i][2] += qi.z << es; ti[i][3] += qi.w << es;
                         } else {
-                            ta[i][0] = fmaf(wr, (float)qi.x, ta[i][0]); ta[i][1] = fmaf(wr, (float)qi.y, ta[i][1]);
-                            ta[i][2] = fmaf(wr, (float)qi.z, ta[i][2]); ta[i][3] = fmaf(wr, (float)qi.w, ta[i][3]);
+                            const float4 qf = ld4f<BITS>(row, ch);
+                            ta[i][0] = fmaf(wr, qf.x, ta[i][0]); ta[i][1] = fmaf(wr, qf.y, ta[i][1]);
+                            ta[i][2] = fmaf(wr, qf.z, ta[i][2]); ta[i][3] = fmaf(wr, qf.w, ta[i][3]);
                         }
                     }
                 }
@@ -880,8 +900,8 @@ torch::Tensor ladder_deploy_fwd(torch::Tensor z, torch::Tensor fa, c10::optional
     auto s = at::cuda::getCurrentCUDAStream();
     const bool zb = z.scalar_type() == torch::kBFloat16;
 #define LD(K) { auto k = K; set_smem(k, smem); k<<<grid, threads, smem, s>>>(p, dp, out.data_ptr<float>(), (int)split, nrb); }
-#define DEP_C(ZT, BI, RO) { if (cpl == 1) LD((deploy_kernel<ZT, BI, RO, 1>)) else if (cpl == 2) LD((deploy_kernel<ZT, BI, RO, 2>)) else LD((deploy_kernel<ZT, BI, RO, 4>)) }
-#define DEP_R(ZT, BI) { if (row) DEP_C(ZT, BI, true) else DEP_C(ZT, BI, false) }
+#define DEP_C(ZT, BI, RO, SH) { if (cpl == 1) LD((deploy_kernel<ZT, BI, RO, SH, 1>)) else if (cpl == 2) LD((deploy_kernel<ZT, BI, RO, SH, 2>)) else LD((deploy_kernel<ZT, BI, RO, SH, 4>)) }
+#define DEP_R(ZT, BI) { if (row) DEP_C(ZT, BI, true, false) else if (p.shift_on) DEP_C(ZT, BI, false, true) else DEP_C(ZT, BI, false, false) }
 #define DEP_B(ZT) { if (bits == 8) DEP_R(ZT, 8) else DEP_R(ZT, 4) }
     if (zb) DEP_B(__nv_bfloat16) else DEP_B(float)
     C10_CUDA_KERNEL_LAUNCH_CHECK();
