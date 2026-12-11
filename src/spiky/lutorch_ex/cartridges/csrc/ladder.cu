@@ -117,27 +117,28 @@ __device__ __forceinline__ void stage_z(const void* z, float* zs, size_t b0, int
 __device__ __forceinline__ void team_reduce_scatter16(float (&v)[TW], int lane) {
 #pragma unroll
     for (int o = TW / 2; o > 0; o >>= 1) {
-        const bool low = (lane & o) == 0;
+        // bitwise selects (one LOP3 each): a data-dependent ?: on registers compiles to divergent branches here
+        const unsigned lowm = (lane & o) ? 0u : ~0u;
 #pragma unroll
         for (int i = 0; i < o; ++i) {
-            const float send = low ? v[o + i] : v[i];
-            const float keep = low ? v[i] : v[o + i];
+            const unsigned a = __float_as_uint(v[i]), b = __float_as_uint(v[o + i]);
+            const float send = __uint_as_float((b & lowm) | (a & ~lowm));
+            const float keep = __uint_as_float((a & lowm) | (b & ~lowm));
             v[i] = keep + __shfl_xor_sync(FULL, send, o, TW);
         }
     }
 }
 
 // The ladder of one table, team-wide, from this lane's margin u (lane j < nap holds probe j; other lanes: no probe).
-// Out, for this lane's probe: m = clamped margin, w = step weight (0 for no probe), cell = step cell, nxt = the probe
-// of the next rank (-1 at the top).
-__device__ __forceinline__ void ladder_ranks(float u, int lane, int nap, float& m, float& w, int& cell, int& nxt,
+// Out, for this lane's probe: m = clamped margin, w = step weight (0 for no probe), cell = step cell, below = the
+// probes ranked below it (bit l = probe l), mmax = the largest clamped margin of the table.
+__device__ __forceinline__ void ladder_ranks(float u, int lane, int nap, float& m, float& w, int& cell,
                                              unsigned& below, float& mmax) {
     const bool valid = lane < nap;
     m = valid ? fmaxf(u, 0.f) : 0.f;
     const unsigned pos = (__ballot_sync(FULL, valid && u > 0.f) >> (threadIdx.x & 16)) & 0xFFFFu;   // bit l: probe l > 0
-    float prev = 0.f, nm = 0.f, mx = 0.f;
+    float prev = 0.f, mx = 0.f;
     unsigned bl = 0u;                                    // bit l: probe l ranks below this lane's probe
-    int nx = -1;
 #pragma unroll 4
     for (int l = 0; l < nap; ++l) {
         const float ml = __shfl_sync(FULL, m, l, TW);
@@ -145,13 +146,9 @@ __device__ __forceinline__ void ladder_ranks(float u, int lane, int nap, float& 
         bl |= (unsigned)lt << l;
         prev = lt ? fmaxf(prev, ml) : prev;
         mx = fmaxf(mx, ml);
-        const bool cand = !lt && l != lane && (nx < 0 || ml < nm);
-        nx = cand ? l : nx;
-        nm = cand ? ml : nm;
     }
     w = valid ? m - prev : 0.f;
     cell = (int)(__brev(pos & ~bl) >> (32 - nap));      // probe l -> bit nap-1-l (probe 0 = MSB)
-    nxt = nx;
     below = bl;
     mmax = mx;
 }
@@ -257,8 +254,8 @@ __global__ void __launch_bounds__(256) fwd_kernel(LP p, float* __restrict__ out,
         const int gt = g * p.tph + (t < p.tph ? t : 0);
         float ks = tv ? 1.f : 0.f;
         if (p.keep && tv) ks = p.keep[(size_t)b * p.G * p.tph + gt] ? p.keep_scale : 0.f;
-        float m, w, mmax; int cell, nxt; unsigned below;
-        ladder_ranks(margin_s(p, zr, gt, lane), lane, nap, m, w, cell, nxt, below, mmax);
+        float m, w, mmax; int cell; unsigned below;
+        ladder_ranks(margin_s(p, zr, gt, lane), lane, nap, m, w, cell, below, mmax);
         w = fwd_weight(p, w, m, below, mmax, lane, ks);
         const WT* Wt = Wg + ((size_t)gt << nap) * d_out;
         unsigned um = union_steps(w != 0.f);
@@ -330,8 +327,9 @@ __global__ void __launch_bounds__(512) bwd_kernel(LP p, BP q) {
         if (b + NT < b_hi) u_next = margin(p, static_cast<const ZT*>(p.z) + (size_t)(b + NT) * p.D, gt, lane);
         float ks = live ? 1.f : 0.f;
         if (p.keep && live) ks = p.keep[(size_t)b * p.G * p.tph + gt] ? p.keep_scale : 0.f;
-        float m, w, mmax; int cell, nxt; unsigned below;
-        ladder_ranks(u, lane, nap, m, w, cell, nxt, below, mmax);
+        float m, w, mmax; int cell; unsigned below;
+        __syncwarp();
+        ladder_ranks(u, lane, nap, m, w, cell, below, mmax);
         const bool pos = ks != 0.f && lane < nap && m > 0.f;
         float wq = p.shift_on ? po2(w, p.shift_lo, p.shift_hi) : w;
         wq *= ks;
@@ -349,6 +347,8 @@ __global__ void __launch_bounds__(512) bwd_kernel(LP p, BP q) {
         // dot product has its own register and the rows of all steps are loaded together; one reduce-scatter then
         // gives lane i the full R_i.
         const unsigned upos = union_steps(pos);
+        // pass 1: every step's row loads, partial dot products (one register per slot) and gradient reductions;
+        // pass 2: one butterfly per step slot. (Shuffles between the loads would serialise them.)
         float part[TW];
 #pragma unroll
         for (int st = 0; st < TW; ++st) {
@@ -356,6 +356,7 @@ __global__ void __launch_bounds__(512) bwd_kernel(LP p, BP q) {
             if ((upos >> st) & 1u) {                          // warp-uniform: a step either team reads
                 const int cs = __shfl_sync(FULL, cell, st, TW);
                 const float wqs = __shfl_sync(FULL, wq, st, TW);
+                float pp = 0.f;
                 if ((posm >> st) & 1u) {
                     const RT* row = Wt + (unsigned)(cs * d_out);
                     float* grow = gEt + (unsigned)(cs * d_out);
@@ -364,10 +365,8 @@ __global__ void __launch_bounds__(512) bwd_kernel(LP p, BP q) {
                         const int ch = lane + TW * i;
                         if (ch < nch) {
                             const float4 v = ldc<VEC>(row, ch);
-                            float pp = part[st];
                             pp = fmaf(v.x, gv[i].x, pp);
                             if (VEC == 4) { pp = fmaf(v.y, gv[i].y, pp); pp = fmaf(v.z, gv[i].z, pp); pp = fmaf(v.w, gv[i].w, pp); }
-                            part[st] = pp;
                             if (wqs != 0.f) {
                                 if (VEC == 4) {
                                     const float4 a = make_float4(wqs * gv[i].x, wqs * gv[i].y, wqs * gv[i].z, wqs * gv[i].w);
@@ -380,12 +379,28 @@ __global__ void __launch_bounds__(512) bwd_kernel(LP p, BP q) {
                         }
                     }
                 }
+                part[st] = pp;
             }
         }
-        team_reduce_scatter16(part, lane);
-        const float myR = part[0];
-        float Rn = __shfl_sync(FULL, myR, nxt < 0 ? lane : nxt, TW);
-        if (nxt < 0) Rn = 0.f;
+        float myR = 0.f;
+#pragma unroll
+        for (int st = 0; st < TW; ++st) {
+            if ((upos >> st) & 1u) {
+                float pp = part[st];
+#pragma unroll
+                for (int o = TW / 2; o > 0; o >>= 1) pp += __shfl_xor_sync(FULL, pp, o, TW);
+                myR = lane == st ? pp : myR;
+            }
+        }
+        // R of the next rank: the probe whose below-set is this probe's plus itself (none above the top: 0)
+        const unsigned succ_below = below | (1u << lane);
+        float Rn = 0.f;
+#pragma unroll 4
+        for (int l = 0; l < nap; ++l) {
+            const float Rl = __shfl_sync(FULL, myR, l, TW);
+            const unsigned bll = __shfl_sync(FULL, below, l, TW);
+            Rn = bll == succ_below ? Rl : Rn;
+        }
         if (pos) {
             const float gu = ks * (myR - Rn);
             if (gu != 0.f) {
@@ -585,8 +600,8 @@ __global__ void __launch_bounds__(256) deploy_kernel(LP p, DP dp, float* __restr
         const int t = t0 + prt;
         const bool tv = live && t < p.tph;
         const int gt = g * p.tph + (t < p.tph ? t : 0);
-        float m, w, mmax; int cell, nxt; unsigned below;
-        ladder_ranks(margin_s(p, zr, gt, lane), lane, nap, m, w, cell, nxt, below, mmax);
+        float m, w, mmax; int cell; unsigned below;
+        ladder_ranks(margin_s(p, zr, gt, lane), lane, nap, m, w, cell, below, mmax);
         w = fwd_weight(p, w, m, below, mmax, lane, tv ? 1.f : 0.f);
         int e = 0;
         if (shift && w != 0.f) { int ee; frexpf(w, &ee); e = ee - 1 - p.shift_lo; }   // w = 2^(e + lo)

@@ -15,7 +15,7 @@ from . import _ladder_math as lm
 from ._cuda_ext import Extension, device_problem, not_covered
 from ._dtypes import _CUDA_INPUT_DTYPES, _CUDA_TABLE_DTYPES, unsupported_dtype
 
-EXT = Extension("lutorch_ex_ladder", ["ladder.cu"])
+EXT = Extension("lutorch_ex_ladder", ["ladder.cu"], extra_cuda_cflags=["-lineinfo"])   # -lineinfo: profiler source view only
 REFERENCE = "LadderLUT"
 #: The largest d_out the kernels take (16 lanes x 4 chunks of 4 channels, or x 16 single channels).
 MAX_D_OUT = 256
@@ -33,7 +33,7 @@ class LadderKnobs:
     * ``fwd_split``: teams sharing one sample's tables (0: 1 when there are enough samples to fill the GPU, else up to
       ``fwd_teams``).
     * ``bwd_teams``: teams per backward CTA (default 32: 512 threads; at most 32).
-    * ``bwd_chunks``: sample chunks per table (0: enough CTAs to fill the GPU twice).
+    * ``bwd_chunks``: sample chunks per table (0: enough that the tables in flight fit in a quarter of L2).
     * ``bwd_mode``: how the backward accumulates the table gradient: 0 auto (= 3), 2 a shared-memory copy of the
       table's gradient (float atomics; when it fits), 3 global vector reductions.
     * ``deploy_teams`` / ``deploy_split``: the inference kernel's ``fwd_teams`` / ``fwd_split``.
@@ -125,13 +125,30 @@ def effective_table(W2: torch.Tensor, aff: Optional[torch.Tensor], n_tables: int
     return EXT.get().ladder_prep(W2, aff, n_tables, nap, bits, 1 if gran == "row" else 0, True, False)[0]
 
 
-def bwd_launch(kn: "LadderKnobs", G: int, tph: int, B: int, device) -> tuple:
-    """(chunks, shared-memory limit) of the backward launch for these knobs."""
+def bwd_launch(kn: "LadderKnobs", G: int, tph: int, B: int, nap: int, d_out: int, read_bytes: int, device) -> tuple:
+    """(chunks, shared-memory limit) of the backward launch. The backward is table-major: each resident CTA works on
+    one table, whose gradient (float32) and rows are then hot in L2. ``bwd_chunks=0`` splits each table's samples into
+    enough chunks (CTAs ordered chunk-fastest) that the tables in flight -- about 2 CTAs per SM -- take at most a
+    quarter of L2 (measured on the H100: 8 chunks at the champion shape, 25% faster than 1), and never chunks of fewer
+    than 512 samples."""
     sms, smem = _device_info(device)
     chunks = kn.bwd_chunks
-    if not chunks:                         # at least two CTAs per SM, but never chunks of fewer than 256 samples
-        chunks = max(1, min(-(-2 * sms // (G * tph)), B // 256))
+    if not chunks:
+        l2 = _l2_bytes(device)
+        per_table = (d_out << nap) * (4 + read_bytes)
+        in_flight = 2 * sms
+        chunks = max(1, min(-(-in_flight * per_table // max(1, l2 // 4)), B // 512))
     return chunks, smem - _SMEM_HEADROOM
+
+
+_L2: dict = {}
+
+
+def _l2_bytes(dev: torch.device) -> int:
+    i = dev.index if dev.index is not None else torch.cuda.current_device()
+    if i not in _L2:
+        _L2[i] = int(getattr(torch.cuda.get_device_properties(i), "L2_cache_size", 0) or 40 * 2 ** 20)
+    return _L2[i]
 
 
 class FusedLadder(torch.autograd.Function):
@@ -161,7 +178,7 @@ class FusedLadder(torch.autograd.Function):
         z, weights, aff, fa, fb, keep, R = ctx.saved_tensors
         cfg = ctx.cfg
         G, tph, nap, d_out = cfg["G"], cfg["tph"], cfg["nap"], cfg["d_out"]
-        chunks, smem = bwd_launch(cfg["knobs"], G, tph, z.shape[0], z.device)
+        chunks, smem = bwd_launch(cfg["knobs"], G, tph, z.shape[0], nap, d_out, R.element_size(), z.device)
         sl, se = cfg["shift"] or (0, 0)
         gz, gW, ga = EXT.get().ladder_bwd(go.float().contiguous(), z, fa, fb, R, weights.reshape(-1, d_out), aff,
                                           keep, cfg["keep_scale"], sl, se, G, tph, nap, cfg["knobs"].bwd_teams,
