@@ -17,6 +17,9 @@ from .cartridges import (
     FusedManifestoHardLUT,
     FusedManifestoSoftLUT,
     LadderLUT,
+    FusedLadderLUT,
+    DeployedLadderLUT,
+    LadderKnobs,
     ManifestoHardLUT,
     ManifestoLUT,
     ManifestoSoftLUT,
@@ -52,5 +55,8 @@ __all__ = [
     "load_deployment",
     "DeployedQuantisedConfidenceLUT",
     "LadderLUT",
+    "FusedLadderLUT",
+    "DeployedLadderLUT",
+    "LadderKnobs",
     "SupportsDeploymentExport",
 ]

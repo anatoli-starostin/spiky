@@ -52,8 +52,8 @@ class LadderBase(ManifestoLUT):
             raise ValueError(f"{type(self).__name__}: table_quant must be one of {TABLE_QUANTS}, got {table_quant!r}")
         if quant_gran not in lm.QUANT_GRANS:
             raise ValueError(f"{type(self).__name__}: quant_gran must be one of {lm.QUANT_GRANS}, got {quant_gran!r}")
-        if step_shift_levels is not None and not 1 <= int(step_shift_levels) <= 32:
-            raise ValueError(f"{type(self).__name__}: step_shift_levels must be in [1, 32] or None, "
+        if step_shift_levels is not None and not 1 <= int(step_shift_levels) <= 24:
+            raise ValueError(f"{type(self).__name__}: step_shift_levels must be in [1, 24] or None, "
                              f"got {step_shift_levels}")
         self.probe_scope = probe_scope
         self.table_affine = bool(table_affine)
@@ -191,7 +191,7 @@ class LadderBase(ManifestoLUT):
         if self.anchor_b is not None:
             tensors["anchor_b"] = self.anchor_b.clone()
         if self.table_affine:
-            tensors["bias_sum"] = self.aff_bias.float().sum(1).contiguous()
+            tensors["bias"] = self.aff_bias.float().sum(1).contiguous()
         return {
             "format": "ladder_q",
             "decompress_scale": None,
@@ -210,3 +210,8 @@ class LadderBase(ManifestoLUT):
     def from_deployment(cls, spec, tensors: dict, meta: dict, device=None):
         from .deployed_ladder import DeployedLadderLUT
         return DeployedLadderLUT(spec, tensors, meta, device=device)
+
+
+from ..deploy_registry import register_rebuilder  # noqa: E402  (bottom import, as quantised_confidence)
+
+register_rebuilder("ladder_q", LadderBase.from_deployment)

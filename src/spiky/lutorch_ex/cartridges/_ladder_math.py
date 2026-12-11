@@ -126,9 +126,11 @@ def quantise_tables(v: torch.Tensor, bits: int, gran: str) -> Tuple[torch.Tensor
     """``v [G, tph, K, d_out]`` -> ``(q int8 [G, tph, K, d_out], scale float32 keepdim)``; ``q * scale`` is the
     fake-quant value."""
     qmax = qmax_of(bits)
-    amax = table_absmax(v.float(), gran)
-    q = torch.clamp(torch.round(v.float() * (qmax / amax)), -qmax, qmax)
-    return q.to(torch.int8), amax / qmax
+    vf = v if v.dtype == torch.float64 else v.float()
+    amax = table_absmax(vf, gran)
+    qm = torch.full_like(amax, qmax)          # tensor / tensor: an IEEE division (a Python-scalar division in ATen is a
+    q = torch.clamp(torch.round(vf * (qm / amax)), -qmax, qmax)   # multiplication by the reciprocal), as the kernels
+    return q.to(torch.int8), amax / qm
 
 
 def fake_quant_tables(v: torch.Tensor, bits: int, gran: str) -> torch.Tensor:
