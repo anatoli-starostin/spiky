@@ -143,8 +143,10 @@ class FusedLadder(torch.autograd.Function):
         ext = EXT.get()
         G, tph, nap, d_out = cfg["G"], cfg["tph"], cfg["nap"], cfg["d_out"]
         W2 = weights.reshape(-1, d_out)
-        R = W2 if (aff is None and not cfg["bits"]) else effective_table(W2, aff, G * tph, nap, cfg["bits"],
-                                                                          cfg["gran"])
+        R = cfg.get("R")
+        if R is None:
+            R = W2 if (aff is None and not cfg["bits"]) else effective_table(W2, aff, G * tph, nap, cfg["bits"],
+                                                                              cfg["gran"])
         sl, se = cfg["shift"] or (0, 0)
         kn = cfg["knobs"]
         teams, split = fwd_launch(kn.fwd_teams, kn.fwd_split, z.shape[0], G, z.shape[1], d_out, z.device)

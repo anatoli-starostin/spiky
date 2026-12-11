@@ -130,66 +130,56 @@ __device__ __forceinline__ void team_reduce_scatter16(float (&v)[TW], int lane) 
 // The ladder of one table, team-wide, from this lane's margin u (lane j < nap holds probe j; other lanes: no probe).
 // Out, for this lane's probe: m = clamped margin, w = step weight (0 for no probe), cell = step cell, nxt = the probe
 // of the next rank (-1 at the top).
-__device__ __forceinline__ void ladder_ranks(float u, int lane, int nap, float& m, float& w, int& cell, int& nxt) {
+__device__ __forceinline__ void ladder_ranks(float u, int lane, int nap, float& m, float& w, int& cell, int& nxt,
+                                             unsigned& below, float& mmax) {
     const bool valid = lane < nap;
     m = valid ? fmaxf(u, 0.f) : 0.f;
     const unsigned pos = (__ballot_sync(FULL, valid && u > 0.f) >> (threadIdx.x & 16)) & 0xFFFFu;   // bit l: probe l > 0
-    float prev = 0.f, nm = 0.f;
-    unsigned below = 0u;                                 // bit l: probe l ranks below this lane's probe
+    float prev = 0.f, nm = 0.f, mx = 0.f;
+    unsigned bl = 0u;                                    // bit l: probe l ranks below this lane's probe
     int nx = -1;
 #pragma unroll 4
     for (int l = 0; l < nap; ++l) {
         const float ml = __shfl_sync(FULL, m, l, TW);
         const bool lt = ml < m || (ml == m && l < lane);
-        below |= (unsigned)lt << l;
+        bl |= (unsigned)lt << l;
         prev = lt ? fmaxf(prev, ml) : prev;
+        mx = fmaxf(mx, ml);
         const bool cand = !lt && l != lane && (nx < 0 || ml < nm);
         nx = cand ? l : nx;
         nm = cand ? ml : nm;
     }
     w = valid ? m - prev : 0.f;
-    cell = (int)(__brev(pos & ~below) >> (32 - nap));   // probe l -> bit nap-1-l (probe 0 = MSB)
+    cell = (int)(__brev(pos & ~bl) >> (32 - nap));      // probe l -> bit nap-1-l (probe 0 = MSB)
     nxt = nx;
+    below = bl;
+    mmax = mx;
 }
 
-// The step-weight threshold (forward only, variant b2): this lane's weight after pruning and merging. A kept step
-// receives the weights of the dropped steps ranked between the previous kept step and itself; the highest kept step
-// also those ranked above it.
-__device__ __forceinline__ float prune_b2(float w, float m, int lane, int nap, float tau) {
+// The step-weight threshold (forward only, variant b2): this lane's weight after pruning and merging. The step
+// weights are the gaps of the sorted margins, so the merged weights telescope: a kept step receives the gaps of the
+// dropped steps between the previous kept step and itself, i.e. its weight becomes m_j - m_pk (m_pk: the margin of
+// the previous kept step, 0 if none), and the highest kept step also those above it: m_max - m_pk. (The reference
+// sums the gaps one by one; the two agree up to float rounding.)
+__device__ __forceinline__ float prune_b2(float w, float m, unsigned below, float mmax, int lane, int nap, float tau) {
     const int tb = threadIdx.x & 16;
-    const bool valid = lane < nap;
-    const bool act = valid && w > 0.f, kept = act && w >= tau;
+    const bool kept = lane < nap && w > 0.f && w >= tau;
     const unsigned keptm = (__ballot_sync(FULL, kept) >> tb) & 0xFFFFu;
-    const unsigned dropm = (__ballot_sync(FULL, act && !kept) >> tb) & 0xFFFFu;
-    float pkm = 0.f;
-    int pki = -1;
-    bool top = true;
+    const unsigned kb = keptm & below;                    // kept probes ranked below this lane's
+    float mpk = 0.f;
+#pragma unroll 4
     for (int l = 0; l < nap; ++l) {
         const float ml = __shfl_sync(FULL, m, l, TW);
-        if (((keptm >> l) & 1u) && l != lane) {
-            if (ml < m || (ml == m && l < lane)) {
-                if (pki < 0 || ml > pkm || (ml == pkm && l > pki)) { pkm = ml; pki = l; }
-            } else {
-                top = false;
-            }
-        }
+        if ((kb >> l) & 1u) mpk = fmaxf(mpk, ml);
     }
-    float inc = 0.f;
-    for (int l = 0; l < nap; ++l) {
-        const float ml = __shfl_sync(FULL, m, l, TW);
-        const float wl = __shfl_sync(FULL, w, l, TW);
-        if ((dropm >> l) & 1u) {
-            const bool below = ml < m || (ml == m && l < lane);
-            const bool above_pk = pki < 0 || ml > pkm || (ml == pkm && l > pki);
-            if ((below && above_pk) || (!below && top)) inc += wl;
-        }
-    }
-    return kept ? w + inc : 0.f;
+    const bool top = (keptm & ~below & ~(1u << lane)) == 0u;
+    return kept ? (top ? mmax : m) - mpk : 0.f;
 }
 
 // Forward weight of this lane's step: the threshold, the power-of-two rounding, the dropout / validity scale.
-__device__ __forceinline__ float fwd_weight(const LP& p, float w, float m, int lane, float ks) {
-    if (p.tau > 0.f) w = prune_b2(w, m, lane, p.nap, p.tau);
+__device__ __forceinline__ float fwd_weight(const LP& p, float w, float m, unsigned below, float mmax, int lane,
+                                            float ks) {
+    if (p.tau > 0.f) w = prune_b2(w, m, below, mmax, lane, p.nap, p.tau);
     if (p.shift_on) w = po2(w, p.shift_lo, p.shift_hi);
     return w * ks;
 }
@@ -267,9 +257,9 @@ __global__ void __launch_bounds__(256) fwd_kernel(LP p, float* __restrict__ out,
         const int gt = g * p.tph + (t < p.tph ? t : 0);
         float ks = tv ? 1.f : 0.f;
         if (p.keep && tv) ks = p.keep[(size_t)b * p.G * p.tph + gt] ? p.keep_scale : 0.f;
-        float m, w; int cell, nxt;
-        ladder_ranks(margin_s(p, zr, gt, lane), lane, nap, m, w, cell, nxt);
-        w = fwd_weight(p, w, m, lane, ks);
+        float m, w, mmax; int cell, nxt; unsigned below;
+        ladder_ranks(margin_s(p, zr, gt, lane), lane, nap, m, w, cell, nxt, below, mmax);
+        w = fwd_weight(p, w, m, below, mmax, lane, ks);
         const WT* Wt = Wg + ((size_t)gt << nap) * d_out;
         unsigned um = union_steps(w != 0.f);
         while (um) {
@@ -340,8 +330,8 @@ __global__ void __launch_bounds__(512) bwd_kernel(LP p, BP q) {
         if (b + NT < b_hi) u_next = margin(p, static_cast<const ZT*>(p.z) + (size_t)(b + NT) * p.D, gt, lane);
         float ks = live ? 1.f : 0.f;
         if (p.keep && live) ks = p.keep[(size_t)b * p.G * p.tph + gt] ? p.keep_scale : 0.f;
-        float m, w; int cell, nxt;
-        ladder_ranks(u, lane, nap, m, w, cell, nxt);
+        float m, w, mmax; int cell, nxt; unsigned below;
+        ladder_ranks(u, lane, nap, m, w, cell, nxt, below, mmax);
         const bool pos = ks != 0.f && lane < nap && m > 0.f;
         float wq = p.shift_on ? po2(w, p.shift_lo, p.shift_hi) : w;
         wq *= ks;
@@ -595,9 +585,9 @@ __global__ void __launch_bounds__(256) deploy_kernel(LP p, DP dp, float* __restr
         const int t = t0 + prt;
         const bool tv = live && t < p.tph;
         const int gt = g * p.tph + (t < p.tph ? t : 0);
-        float m, w; int cell, nxt;
-        ladder_ranks(margin_s(p, zr, gt, lane), lane, nap, m, w, cell, nxt);
-        w = fwd_weight(p, w, m, lane, tv ? 1.f : 0.f);
+        float m, w, mmax; int cell, nxt; unsigned below;
+        ladder_ranks(margin_s(p, zr, gt, lane), lane, nap, m, w, cell, nxt, below, mmax);
+        w = fwd_weight(p, w, m, below, mmax, lane, tv ? 1.f : 0.f);
         int e = 0;
         if (shift && w != 0.f) { int ee; frexpf(w, &ee); e = ee - 1 - p.shift_lo; }   // w = 2^(e + lo)
         float ta[CPL][4];
