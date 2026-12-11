@@ -93,19 +93,21 @@ is quantised to int8, post-training); `load_deployment` rebuilds `DeployedLadder
 architecture-specific, `red.global.add.v4.f32` is used on sm_90+ and scalar atomics below).
 
 * **Team of 16 lanes per (sample, table).** Lane `j < nap` loads probe `j`'s margin; an all-pairs comparison (nap
-  shuffles, registers only) gives each lane its probe's rank mask, step weight, step cell (a bit reversal of
-  "positive and not ranked below") and the probe of the next rank. The threshold and the power-of-two rounding are a
-  few more instructions. Nothing per probe touches global memory.
+  shuffles, registers only) gives each lane its probe's below-set (a bit mask), step weight, step cell (a bit
+  reversal of "positive and not ranked below") and the table's largest margin. The threshold is one more masked max
+  (the merged weights telescope to `m_j - m_prevkept`), the power-of-two rounding a few instructions. Nothing per probe
+  touches global memory.
 * **Rows**: lane `l` owns the 4-channel chunks `l, l+16, ...`; a step's row is one coalesced 16-byte load per lane
   (8 bytes bfloat16, 4 / 2 bytes int8 / int4) and its contribution stays in the lane's registers. The two teams of a
   warp step through the union of their steps with full-warp shuffles (no divergence handling).
 * **Forward** (row-major): a CTA serves one group and `NT / split` samples, whose input rows it stages in shared
   memory; CTAs are ordered group-major, so the running CTAs' tables (one group's, 12.6 MB at the champion shape in
   float32) stay in L2. Pruned steps, steps rounded to 0 and dropped tables are not read.
-* **Backward** (table-major): a CTA serves one table and a chunk of samples; per sample the positive steps' rows are
-  read once (unrolled slots so all loads are in flight), `R_i` by one 16-lane reduce-scatter, the margin gradients go
-  to the input gradient with global reductions, `w_i * go` to the table gradient with one `red.global.add.v4.f32` per
-  lane (the table-major order keeps the tables in flight in L2). A finalize kernel applies the straight-through fold
+* **Backward** (table-major): a CTA serves one table and a chunk of samples (chunks chosen so that the tables in
+  flight fit in a quarter of L2); per sample the positive steps' rows are read once (unrolled slots, all loads in
+  flight before the 16-lane butterflies that give `R_i`), the margin gradients `R_i - R_succ` (the successor is the
+  probe whose below-set is this probe's plus itself) go to the input gradient with global reductions, `w_i * go` to
+  the table gradient with one `red.global.add.v4.f32` per lane. A finalize kernel applies the straight-through fold
   (`gW = gE a` in the latent dtype, `ga = sum_cells gE W`).
 * **Effective table**: with the affine or the quantisation, one prep kernel writes `Q(W a)` per call (scales computed
   inside); inference without grad caches it between calls.
@@ -118,7 +120,9 @@ on sm_90 (`ATOMS.CAST.SPIN`), 2x slower than global vector reductions for the ta
 of the steps by cell (no float atomics) lost to its per-sub-chunk overhead (the gradient of one table, 196 KB, leaves
 room for only 64 samples per sub-chunk); lanes owning whole rows (16-byte loads from 16 different rows) were bound
 by L1 wavefronts (6x more than lanes sharing a row); half-warp shuffle masks made the compiler add a divergence
-check (about 10 instructions) to every shuffle.
+check (about 10 instructions) to every shuffle; a data-dependent `c ? a : b` between registers compiled into
+divergent branches with register moves (bitwise selects fix it); searching the successor inside the rank loop cost
+40 instructions per probe.
 
 ## Tests
 
@@ -160,10 +164,68 @@ The first call builds the extension (about 1.5 minutes). The run takes a few min
 
 ## Numbers
 
-Measured on an H100 80GB HBM3 that another job kept 85-100% busy (**shared GPU, indicative only**); the numbers of
-record will come from re-runs of the benchmark on clean H100 / RTX 5090 machines.
+Measured with `bench_ladder.py` on an H100 80GB HBM3 (sm_90, torch 2.9.1+cu130) that another job kept 85-100% busy:
+**shared GPU, indicative only**. The numbers of record will come from re-runs of the benchmark on clean H100 and
+RTX 5090 machines. Champion layer (512 tables of 1024 x 48, nap 10, global single probes), `x ~ N(0, 1)`;
+"research" is the fused ladder kernel the cartridge was ported from (same maths, `--baseline-dir`).
 
-*(filled in below)*
+Training step (forward + backward of the cartridge), ms and peak MiB above the inputs:
+
+| B | option | fwd | bwd | step | peak MiB | rows read / active per table |
+| --- | --- | --- | --- | --- | --- | --- |
+| 16,384 | research (affine, dropout 0.2) | 7.65 | 21.98 | 29.63 | 568 | |
+| 16,384 | plain | 4.98 | 9.79 | 14.77 | 240 | 5.00 / 5.00 |
+| 16,384 | affine, dropout 0.2 (the research config) | 4.85 | 10.36 | **15.21** | 344 | 5.00 / 5.00 |
+| 16,384 | + int8 | 5.35 | 10.38 | 15.73 | 344 | 5.00 / 5.00 |
+| 16,384 | + int4 | 5.23 | 10.44 | 15.67 | 344 | 5.00 / 5.00 |
+| 16,384 | + int4, row scales | 5.15 | 10.61 | 15.77 | 344 | 5.00 / 5.00 |
+| 16,384 | + shift (8 levels) | 5.67 | 10.63 | 16.30 | 344 | 4.87 / 5.00 |
+| 16,384 | + tau 0.33 | 5.16 | 10.19 | 15.35 | 344 | 1.67 / 5.00 |
+| 16,384 | + int8 + shift + tau 0.33 | 5.75 | 10.69 | 16.43 | 344 | 1.67 / 5.00 |
+| 16,384 | bfloat16 latent table + int8 | 5.14 | 10.14 | 15.28 | 296 | 5.00 / 5.00 |
+| 16,384 | bfloat16 input | 4.93 | 10.00 | 14.92 | 356 | 5.00 / 5.00 |
+| 24,576 | research (affine, dropout 0.2) | 11.23 | 31.30 | 42.53 | 756 | |
+| 24,576 | affine, dropout 0.2 | 7.38 | 15.76 | **23.14** | 372 | 5.00 / 5.00 |
+| 24,576 | + int8 + shift + tau 0.33 | 8.54 | 16.06 | 24.60 | 372 | 1.67 / 5.00 |
+| 4,096 | PyTorch reference (`LadderLUT`, eager) | 52.26 | 21.47 | 73.73 | 1500 | |
+| 4,096 | fused | 1.61 | 3.13 | 4.75 | 302 | |
+
+Inference (eval, no grad), ms per call:
+
+| B | research (float32) | fused (float32 table) | deployed int8 | deployed int4 | int8 + tau 0.33 | int4 + shift + tau 0.33 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0.300 | 0.029 | 0.027 | 0.027 | 0.020 | 0.022 |
+| 64 | 0.480 | 0.034 | 0.031 | 0.031 | 0.024 | 0.026 |
+| 4,096 | 2.341 | 1.416 | 1.62 | 1.68 | 1.41 | 1.66 |
+
+Kernel time alone (ncu, B = 16,384, same GPU): forward 2.6 ms (research 3.7), backward 6.2 ms with 1 sample chunk and
+about 25% less with the default L2-aware chunks (research 11.4 ms plus its per-probe gradient reduction); the
+effective-table prep 0.13 ms and the finalize 0.23 ms per step with the affine or quantisation.
+
+Reads with `tau`: the forward reads only the kept steps (`read_stats`): at `tau = 0.33` on `N(0, 1)` inputs 1.67 of
+5.0 active rows per table (-67%). On a trained model the fraction depends on its margin distribution. The training
+forward reads the kept rows but the backward reads all positive steps (straight-through), so `tau` mainly pays off in
+deployment.
+
+Bandwidth: the forward's row traffic corresponds to about 1.3 TB/s at the champion shape (40% of the H100's
+3.35 TB/s DRAM peak, `fwd GB/s` in the benchmark); the rows come mostly from L2 (one group's tables, 12.6 MB, are
+resident at a time; ncu: L2 hit rate 94%, DRAM throughput 7%).
+
+### What limits further gains
+
+* **Ranking, not bandwidth.** Every kernel is instruction-bound (ncu: SM throughput 70-78%, memory 30-60%). Per
+  (sample, table) the team spends about 110-130 warp-instructions ranking the nap = 10 margins (an all-pairs loop:
+  nap shuffles of ~11 instructions) against about 25 per row read (one 16-byte load and 4 FMAs per lane). That is
+  why `tau` and int8 / int4 tables save memory traffic but barely time on this shape: they shrink the cheap part.
+  The remaining levers are in the ranking: a 16-lane bitonic sort (~20% fewer instructions at nap 10, ~45% at
+  nap <= 8), or three nap-10 tables per warp (30 of 32 lanes busy instead of 20).
+* **Backward scatter.** The table gradient takes one 16-byte `red.global.add` per lane per positive step (6.4 GB of
+  reductions per step at B = 16,384); shared-memory float atomics are a compare-and-swap loop on sm_90 and a
+  per-CTA sort by cell does not amortise. The next step would be a tensor-core formulation of the per-table
+  `A^T go` product (dense `A` tiles of one-hot steps: ~0.8 TFLOP per step in bfloat16, three-term split for float32
+  accuracy).
+* **Small batches** (B = 1, 64) are launch-bound (~20-30 us: one prep-free kernel per call); CUDA graphs would remove
+  the Python and launch overhead.
 
 ## Limits and what is left
 

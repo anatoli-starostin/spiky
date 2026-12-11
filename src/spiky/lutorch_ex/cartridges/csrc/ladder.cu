@@ -112,23 +112,6 @@ __device__ __forceinline__ void stage_z(const void* z, float* zs, size_t b0, int
     __syncthreads();
 }
 
-// Reduce-scatter of 16 values over the 16 lanes of a team: afterwards v[0] of lane l = the sum over the lanes of
-// their v[l] (8 + 4 + 2 + 1 shuffles).
-__device__ __forceinline__ void team_reduce_scatter16(float (&v)[TW], int lane) {
-#pragma unroll
-    for (int o = TW / 2; o > 0; o >>= 1) {
-        // bitwise selects (one LOP3 each): a data-dependent ?: on registers compiles to divergent branches here
-        const unsigned lowm = (lane & o) ? 0u : ~0u;
-#pragma unroll
-        for (int i = 0; i < o; ++i) {
-            const unsigned a = __float_as_uint(v[i]), b = __float_as_uint(v[o + i]);
-            const float send = __uint_as_float((b & lowm) | (a & ~lowm));
-            const float keep = __uint_as_float((a & lowm) | (b & ~lowm));
-            v[i] = keep + __shfl_xor_sync(FULL, send, o, TW);
-        }
-    }
-}
-
 // The ladder of one table, team-wide, from this lane's margin u (lane j < nap holds probe j; other lanes: no probe).
 // Out, for this lane's probe: m = clamped margin, w = step weight (0 for no probe), cell = step cell, below = the
 // probes ranked below it (bit l = probe l), mmax = the largest clamped margin of the table.
@@ -235,7 +218,8 @@ template <typename ZT, typename WT, int VEC, int CPL>
 __global__ void __launch_bounds__(256) fwd_kernel(LP p, float* __restrict__ out, int split, int nrb) {
     extern __shared__ float sm[];                    // z rows [rpc][D], then (split > 1) partials [NT][d_out]
     const int lane = threadIdx.x & (TW - 1), team = threadIdx.x / TW, NT = blockDim.x / TW;
-    const int g = blockIdx.x / nrb, rb = blockIdx.x - g * nrb;
+    const int bid = blockIdx.x;
+    const int g = bid / nrb, rb = bid - g * nrb;
     const int rpc = NT / split, rl = team / split, prt = team - rl * split;
     const int b = rb * rpc + rl;
     const int nap = p.nap, d_out = p.d_out, nch = d_out / VEC;
@@ -306,7 +290,8 @@ __global__ void __launch_bounds__(512) bwd_kernel(LP p, BP q) {
     extern __shared__ float sm[];  // SMEM: gradient [K][d_out], then ga [d_out]
     const int lane = threadIdx.x & (TW - 1), team = threadIdx.x / TW, NT = blockDim.x / TW;
     const int nap = p.nap, d_out = p.d_out, K = 1 << nap, nch = d_out / VEC;
-    const int gt = blockIdx.x / q.nchunk, chk = blockIdx.x - gt * q.nchunk;
+    const int bid = blockIdx.x;
+    const int gt = bid / q.nchunk, chk = bid - gt * q.nchunk;
     const int g = gt / p.tph;
     float* gEs = sm;
     if (SMEM) {
@@ -601,7 +586,8 @@ template <typename ZT, int BITS, bool ROW, bool SHIFT, int CPL>
 __global__ void __launch_bounds__(256) deploy_kernel(LP p, DP dp, float* __restrict__ out, int split, int nrb) {
     extern __shared__ float sm[];
     const int lane = threadIdx.x & (TW - 1), team = threadIdx.x / TW, NT = blockDim.x / TW;
-    const int g = blockIdx.x / nrb, rb = blockIdx.x - g * nrb;
+    const int bid = blockIdx.x;
+    const int g = bid / nrb, rb = bid - g * nrb;
     const int rpc = NT / split, rl = team / split, prt = team - rl * split;
     const int b = rb * rpc + rl;
     const int nap = p.nap, d_out = p.d_out, nch = d_out / 4;
