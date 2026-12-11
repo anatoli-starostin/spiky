@@ -118,9 +118,11 @@ def test_tau_prunes_everything():
     assert f.read_stats(x)["read"] == 0
 
 
-@pytest.mark.parametrize("nap,d_out", [(1, 4), (2, 8), (4, 6), (10, 48), (8, 64), (5, 80), (7, 130), (16, 4)])
+@pytest.mark.parametrize("nap,d_out", [(1, 4), (2, 8), (4, 6), (10, 48), (8, 64), (5, 80), (7, 130), (16, 4),
+                                       (3, 256), (9, 20), (12, 16), (13, 24)])
 def test_fused_geometries(nap, d_out):
-    """Every row layout: 4-channel chunks (one, two or four per lane), single channels (d_out % 4 != 0), nap 1..16."""
+    """Every row layout: 4-channel stripes (up to 64 lanes), single channels (d_out % 4 != 0), nap 1..16 (every
+    sorting-network size of the forward, with and without padding probes)."""
     spec = dict(h_in=2, h_out=2, tph=3, nap=nap, d_in=max(nap, 8), d_out=d_out, anchor_mode="single")
     r, f = _pair(spec, table_affine=True, step_shift_levels=6, prune_tau=0.2)
     _check(r, f, torch.randn(40, 2, max(nap, 8), device=DEV))
@@ -142,14 +144,27 @@ def test_fused_low_precision(xdt, wdt, opts):
 
 
 @pytest.mark.parametrize("knobs", [LadderKnobs(bwd_mode=2), LadderKnobs(bwd_mode=3, bwd_chunks=3),
-                                   LadderKnobs(fwd_teams=4, fwd_split=4, bwd_teams=2),
-                                   LadderKnobs(fwd_teams=16, fwd_split=2, bwd_teams=8, bwd_chunks=2)],
+                                   LadderKnobs(fwd_threads=64, fwd_split=4, fwd_samples=3, bwd_teams=2),
+                                   LadderKnobs(fwd_threads=512, fwd_split=2, bwd_teams=8, bwd_chunks=2)],
                          ids=["smem", "chunks", "split4", "split2"])
 @pytest.mark.parametrize("B", [1, 3, 257])
-def test_fused_launch_variants(knobs, B):
+@pytest.mark.parametrize("quant", [None, "int8"])
+def test_fused_launch_variants(knobs, B, quant):
+    """Forward geometries (threads, table split, samples per CTA) on both forward reads: the latent table with the
+    affine multiplier folded in, and the int8 copy of the quantised table."""
     r, f = _pair(dict(SMALL, anchor_mode="pairs"), knobs=knobs, probe_scope="global", table_affine=True,
-                 table_quant="int8", prune_tau=0.2, table_dropout_rate=0.2)
+                 table_quant=quant, prune_tau=0.2, table_dropout_rate=0.2)
     _check(r, f, torch.randn(B, 2, 16, device=DEV))
+
+
+@pytest.mark.parametrize("knobs", [LadderKnobs(fwd_threads=32), LadderKnobs(fwd_threads=64, fwd_split=2),
+                                   LadderKnobs(fwd_threads=96, fwd_samples=1)], ids=["t32", "t64-split2", "t96-s1"])
+def test_fused_table_rounds(knobs):
+    """More tables per group than forward threads: a CTA builds and reads its tables in several rounds (the last one
+    partial), with and without a table split."""
+    spec = dict(h_in=2, h_out=2, tph=70, nap=6, d_in=16, d_out=12, anchor_mode="single")
+    r, f = _pair(spec, knobs=knobs, table_affine=True, prune_tau=0.1, step_shift_levels=5)
+    _check(r, f, torch.randn(37, 2, 16, device=DEV))
 
 
 @pytest.mark.parametrize("B", [16384, 24576])

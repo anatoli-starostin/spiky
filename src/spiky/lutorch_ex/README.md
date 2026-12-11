@@ -220,7 +220,7 @@ CPU: the torch definition). It folds nothing into `decompress`, so a wrapper wit
 | `LUTORCH_EX_NO_COMPILE` | unset | `1` disables `torch.compile` (the reference forwards and `cell_tv()`) |
 | `LUTORCH_EX_MANI_CUDA_FWD_THREADS`, `_BWD_THREADS`, `_ROWS_PER_CTA`, `_VEC`, `_VEC_BF16`, `_VEC_ATOMICS` | `64`, `64`, `4`, `4`, `4`, `1` | the fused Manifesto kernels' launch configuration, for a `knobs` field left at `None` |
 | `LUTORCH_EX_CONF_CUDA_FWD_THREADS`, `_BWD_THREADS`, `_ROWS_PER_CTA`, `_VEC`, `_VEC_BF16`, `_VEC_ATOMICS` | `64`, `64`, `4`, `4`, `4`, `1` | the same for `FusedConfidenceLUT` |
-| `LUTORCH_EX_LADDER_CUDA_FWD_TEAMS`, `_FWD_SPLIT`, `_BWD_TEAMS`, `_BWD_CHUNKS`, `_BWD_MODE`, `_DEPLOY_TEAMS`, `_DEPLOY_SPLIT` | `8`, `0`, `32`, `0`, `0`, `8`, `0` | the ladder kernels' `LadderKnobs` (0 = chosen per call; see `cartridges/_fused_ladder_cuda.py`) |
+| `LUTORCH_EX_LADDER_CUDA_FWD_THREADS`, `_FWD_SPLIT`, `_FWD_SAMPLES`, `_BWD_TEAMS`, `_BWD_CHUNKS`, `_BWD_MODE`, `_DEPLOY_THREADS`, `_DEPLOY_SPLIT`, `_DEPLOY_SAMPLES` | `0`, `0`, `0`, `32`, `0`, `0`, `0`, `0`, `0` | the ladder kernels' `LadderKnobs` (0 = chosen per call; see `cartridges/_fused_ladder_cuda.py`) |
 | `TORCH_EXTENSIONS_DIR` | `~/.cache/torch_extensions_lutorch_ex` | where the CUDA extensions are built and cached (set to the default when unset) |
 | `SPIKY_CXX_STD` | `c++20` | the C++ standard the extensions are compiled with |
 

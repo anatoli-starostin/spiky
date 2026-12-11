@@ -29,26 +29,30 @@ class LadderKnobs:
     """Launch configuration of the ladder kernels; a field left at None takes ``LUTORCH_EX_LADDER_CUDA_<FIELD>`` from
     the environment, else the built-in default (0 = choose per call).
 
-    * ``fwd_teams``: 16-lane teams per forward CTA (default 8: 128 threads; at most 16).
-    * ``fwd_split``: teams sharing one sample's tables (0: 1 when there are enough samples to fill the GPU, else up to
-      ``fwd_teams``).
+    * ``fwd_threads``: threads per forward CTA (a multiple of 32, at most 512; 0: 512 when the batch fills the GPU,
+      else 256).
+    * ``fwd_split``: CTAs sharing one (group, sample block)'s tables (0: 1 when there are enough samples to fill the
+      GPU, else as many as needed for 2 CTAs per SM).
+    * ``fwd_samples``: samples per forward CTA (0: as many as one round of item builders and the row stripes allow).
     * ``bwd_teams``: teams per backward CTA (default 32: 512 threads; at most 32).
     * ``bwd_chunks``: sample chunks per table (0: enough that the tables in flight fit in a quarter of L2).
     * ``bwd_mode``: how the backward accumulates the table gradient: 0 auto (= 3), 2 a shared-memory copy of the
       table's gradient (float atomics; when it fits), 3 global vector reductions.
-    * ``deploy_teams`` / ``deploy_split``: the inference kernel's ``fwd_teams`` / ``fwd_split``.
+    * ``deploy_threads`` / ``deploy_split`` / ``deploy_samples``: the same for the inference kernel.
     """
     ENV: ClassVar[str] = "LADDER"
-    fwd_teams: Optional[int] = None
+    fwd_threads: Optional[int] = None
     fwd_split: Optional[int] = None
+    fwd_samples: Optional[int] = None
     bwd_teams: Optional[int] = None
     bwd_chunks: Optional[int] = None
     bwd_mode: Optional[int] = None
-    deploy_teams: Optional[int] = None
+    deploy_threads: Optional[int] = None
     deploy_split: Optional[int] = None
+    deploy_samples: Optional[int] = None
 
-    _DEFAULTS: ClassVar[dict] = dict(fwd_teams=8, fwd_split=0, bwd_teams=32, bwd_chunks=0, bwd_mode=0,
-                                     deploy_teams=8, deploy_split=0)
+    _DEFAULTS: ClassVar[dict] = dict(fwd_threads=0, fwd_split=0, fwd_samples=0, bwd_teams=32, bwd_chunks=0,
+                                     bwd_mode=0, deploy_threads=0, deploy_split=0, deploy_samples=0)
 
     def __post_init__(self):
         for f, d in self._DEFAULTS.items():
@@ -68,27 +72,6 @@ def _device_info(dev: torch.device):
     return _SM_COUNT[i]
 
 
-def _split(knob: int, teams: int, n_rows: int, G: int, sms: int) -> int:
-    """Teams per sample in the row-major kernels: the knob, or (0) the smallest power-of-two split giving at least
-    4 CTAs per SM, capped at ``teams``."""
-    if knob:
-        return max(1, min(knob, teams))
-    split = 1
-    while split < teams and G * -(-n_rows * split // teams) < 4 * sms:
-        split *= 2
-    return split
-
-
-def fwd_launch(teams: int, split_knob: int, B: int, G: int, D: int, d_out: int, device) -> tuple:
-    """(teams, split) of a row-major launch: the split for the batch, then fewer teams until the CTA's staged z rows
-    (and split partials) fit in shared memory."""
-    sms, smem = _device_info(device)
-    split = _split(split_knob, teams, B, G, sms)
-    while teams > split and 4 * ((teams // split) * D + (teams * d_out if split > 1 else 0)) > smem - _SMEM_HEADROOM:
-        teams -= split
-    return teams, split
-
-
 def problems(module, x: torch.Tensor, train_kernels: bool = True) -> list:
     """The cases the kernels do not cover, as problem strings (empty: covered)."""
     out = [p for p in (device_problem(x),) if p]
@@ -101,10 +84,6 @@ def problems(module, x: torch.Tensor, train_kernels: bool = True) -> list:
             out.append(f"d_out={module.spec.d_out} (max {MAX_D_OUT})")
     if module.spec.nap > 16:
         out.append(f"nap={module.spec.nap} (max 16)")
-    D = module.spec.h_in * module.spec.d_in
-    if x.is_cuda and 4 * D > _device_info(x.device)[1] - _SMEM_HEADROOM:
-        out.append(f"an input of {D} values per sample (the kernels stage a sample's input in shared memory: at "
-                   f"most {(_device_info(x.device)[1] - _SMEM_HEADROOM) // 4} values on this device)")
     if module.spec.h_in * module.spec.d_in > torch.iinfo(torch.int32).max:
         out.append("an input wider than int32 coordinates")
     return out
@@ -121,8 +100,11 @@ def require_cuda(module, x: torch.Tensor) -> None:
 
 
 def effective_table(W2: torch.Tensor, aff: Optional[torch.Tensor], n_tables: int, nap: int, bits: int, gran: str):
-    """The float32 table the read uses, ``Q(W a)`` (one kernel pass; see ``prep_kernel`` in csrc/ladder.cu)."""
-    return EXT.get().ladder_prep(W2, aff, n_tables, nap, bits, 1 if gran == "row" else 0, True, False)[0]
+    """The float32 table the backward reads, ``Q(W a)``, and with quantisation (``bits``) the int8 copy and scales the
+    forward reads (4x fewer bytes, the same values ``q * scale``): ``(E, Q, S)``, Q / S None without quantisation.
+    One kernel pass (see ``prep_kernel`` in csrc/ladder.cu)."""
+    E, Q, S = EXT.get().ladder_prep(W2, aff, n_tables, nap, bits, 1 if gran == "row" else 0, True, bool(bits))
+    return (E, Q, S) if bits else (E, None, None)
 
 
 def bwd_launch(kn: "LadderKnobs", G: int, tph: int, B: int, nap: int, d_out: int, read_bytes: int, device) -> tuple:
@@ -160,17 +142,25 @@ class FusedLadder(torch.autograd.Function):
         ext = EXT.get()
         G, tph, nap, d_out = cfg["G"], cfg["tph"], cfg["nap"], cfg["d_out"]
         W2 = weights.reshape(-1, d_out)
-        R = cfg.get("R")
-        if R is None:
-            R = W2 if (aff is None and not cfg["bits"]) else effective_table(W2, aff, G * tph, nap, cfg["bits"],
-                                                                              cfg["gran"])
+        tabs = cfg.get("tables")                # inference: the cached (E, Q, S)
+        fold = False
+        if tabs is None:
+            if cfg["bits"]:
+                tabs = effective_table(W2, aff, G * tph, nap, cfg["bits"], cfg["gran"])
+            else:                           # the latent table; the affine multiplier (if any) is folded in the reads
+                tabs, fold = (W2, None, None), aff is not None
+        R, Q, S = tabs
         sl, se = cfg["shift"] or (0, 0)
         kn = cfg["knobs"]
-        teams, split = fwd_launch(kn.fwd_teams, kn.fwd_split, z.shape[0], G, z.shape[1], d_out, z.device)
-        out = ext.ladder_fwd(z, fa, fb, R, keep, cfg["keep_scale"], cfg["tau"], sl, se, bias, G, tph, nap,
-                             teams, split)
+        if Q is not None:                   # quantised: read the int8 copy, scale per row / (table, channel)
+            out = ext.ladder_deploy_fwd(z, fa, fb, Q, S, 8, 1 if cfg["gran"] == "row" else 0, bias, keep,
+                                        cfg["keep_scale"], cfg["tau"], sl, se, G, tph, nap, d_out, kn.fwd_threads,
+                                        kn.fwd_split, kn.fwd_samples)
+        else:
+            out = ext.ladder_fwd(z, fa, fb, R, aff if fold else None, keep, cfg["keep_scale"], cfg["tau"], sl, se,
+                                 bias, G, tph, nap, kn.fwd_threads, kn.fwd_split, kn.fwd_samples)
         ctx.save_for_backward(z, weights, aff, fa, fb, keep, R)
-        ctx.cfg, ctx.has_bias = cfg, bias is not None
+        ctx.cfg, ctx.has_bias, ctx.fold = cfg, bias is not None, fold
         return out
 
     @staticmethod
@@ -181,7 +171,7 @@ class FusedLadder(torch.autograd.Function):
         chunks, smem = bwd_launch(cfg["knobs"], G, tph, z.shape[0], nap, d_out, R.element_size(), z.device)
         sl, se = cfg["shift"] or (0, 0)
         gz, gW, ga = EXT.get().ladder_bwd(go.float().contiguous(), z, fa, fb, R, weights.reshape(-1, d_out), aff,
-                                          keep, cfg["keep_scale"], sl, se, G, tph, nap, cfg["knobs"].bwd_teams,
+                                          ctx.fold, keep, cfg["keep_scale"], sl, se, G, tph, nap, cfg["knobs"].bwd_teams,
                                           chunks, smem, cfg["knobs"].bwd_mode)
         g_bias = go.sum(0) if ctx.has_bias else None
         return (gz.to(z.dtype), gW.view_as(weights), ga.view(G, tph, d_out) if aff is not None else None, g_bias,

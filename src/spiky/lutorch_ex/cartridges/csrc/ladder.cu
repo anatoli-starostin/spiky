@@ -1,36 +1,36 @@
 // The ladder cartridge's CUDA kernels: FusedLadderLUT's training forward and backward, DeployedLadderLUT's inference
 // read, the effective-table preparation and the ladder cell-TV. The maths is defined in cartridges/_ladder_math.py.
 //
-// WORK UNIT: a TEAM of 16 lanes (half a warp) handles one (sample, table). Lane j < nap holds probe j: it loads the
-// probe's margin from the sample's input row, and an all-pairs comparison over the team (nap independent shuffles,
-// registers only; nap <= 16) gives it its probe's rank key (clamped margin, probe index -- ties by probe index, as a
-// stable sort), its step weight w_j = m_j - (the largest smaller clamped margin), its step cell (the positive probes
-// of rank >= its rank) and the probe of the next rank. The threshold tau (the merge of the pruned steps' weights) and
-// the power-of-two rounding are a few more shuffles. Nothing per probe touches global memory.
+// FORWARD (training and deployment, one kernel, fwd_kernel; row-major). A CTA serves one group g -- CTAs are ordered
+// group-major, so the tables the running CTAs read (one group's) stay resident in L2 -- S samples and the group's
+// tables (or a share of them, with a table split for small batches), in rounds:
+//   * items: ONE THREAD PER (sample, table) gathers the table's nap margins and ranks them in registers with a
+//     sorting network (net_size(nap) inputs; no shuffles), giving the steps in rank order: cell = suffix OR of the
+//     probe bits, weight = gap of the sorted margins. The threshold tau (b2 merge), the power-of-two rounding, the
+//     dropout scale and (deployment, row scales) the dequantisation scale are applied there; the non-zero steps go
+//     to shared memory as (row, weight) items, compacted per sample (segmented scan: deterministic order).
+//   * rows: the CTA's lanes form stripes of d_out / 4 lanes (all busy; d_out % 4 != 0: d_out lanes, one channel
+//     each); a stripe reads one item's row with one 16-byte load per lane (8 bytes bfloat16, 4 / 2 for the int8 /
+//     int4 tables) and accumulates in registers; SP stripes share a sample, their partials are summed in shared
+//     memory at the end (fixed order). Pruned steps, steps rounded to 0 and dropped tables make no items.
+//   The per-table affine multiplier is applied to the rows as they are read (no effective table is written); a
+//   quantised table is read as its int8 copy with (table, channel) scales.
 //
-// ROW READS: lane l owns the 4-channel chunks l, l + 16, ... of d_out (one chunk at d_out <= 64; d_out % 4 != 0 reads
-// single channels instead). A step is read by the whole team at once -- one coalesced 16-byte load per lane (8 bytes
-// for a bfloat16 table, 4 / 2 for the int8 / int4 deployment table) -- and its contribution stays in the lane's
-// accumulators: no reductions in the forward. The two teams of a warp step through the union of their steps in lock
-// step (full-warp shuffles, no divergence); a team skips the loads of a step it does not have.
+// BACKWARD (table-major): a TEAM of 16 lanes (half a warp) handles one (sample, table) of the CTA's table: lane
+// j < nap holds probe j; an all-pairs comparison over the team (nap shuffles; ties by probe index, as a stable
+// sort) gives each lane its probe's rank mask, step weight and step cell. Lane l owns the 4-channel chunks l, l + 16,
+// ... of d_out. The teams stride over a chunk of the samples (the next sample's margins are prefetched). For every
+// positive probe's step the team reads the row once (with the affine multiplier folded in when the forward folded
+// it): the dot product R_i = row_i . go (a 16-lane reduction) gives the margin gradients [u > 0] (R_i - R_(i+1)),
+// added to the input gradient with global reductions, and w_i * go is added to the gradient of the effective table
+// with one vector reduction per lane (red.global.add.v4.f32 on sm_90+; the table-major order keeps the tables in
+// flight in L2), or, with bwd_mode 2, into a shared-memory copy of the table's gradient (float atomics, a
+// compare-and-swap loop). The epilogue / finalize kernel applies the straight-through backward of the folded affine
+// multiplier: gW = gE a (in the latent dtype), ga = sum over cells of gE W.
 //
-// FORWARD (row-major): a CTA serves one group g -- CTAs are ordered group-major, so the tables the running CTAs read
-// (one group's) stay resident in L2 -- and NT / split samples, whose input rows it first stages in shared memory; a
-// team loops over the tables part, part + split, ... of its sample; split > 1 (few samples) reduces the teams' partials
-// in shared memory. Steps pruned by tau, steps rounded to 0 and dropped tables are not read.
-//
-// BACKWARD (table-major): a CTA serves one table and a chunk of the samples; its teams stride over the samples (the
-// next sample's margins are prefetched). For every positive probe's step the team reads the row once: the dot product
-// R_i = row_i . go (a 16-lane reduction) gives the margin gradients [u > 0] (R_i - R_(i+1)), added to the input
-// gradient with global reductions, and w_i * go is added to the gradient of the effective table with one vector
-// reduction per lane (red.global.add.v4.f32 on sm_90+; the table-major order keeps the tables in flight in L2), or,
-// with bwd_mode 2, into a shared-memory copy of the table's gradient (float atomics, a compare-and-swap loop).
-// The epilogue / finalize kernel applies the straight-through backward of the folded affine multiplier:
-// gW = gE a (in the latent dtype), ga = sum over cells of gE W.
-//
-// EFFECTIVE TABLE: with the per-table affine multiplier or table quantisation, prep_kernel writes the table the read
-// uses, Q(W a), once per forward call (one pass over the table; the (table, channel) or row absmax scales computed
-// inside), and both reads use it.
+// EFFECTIVE TABLE: with table quantisation, prep_kernel writes the table the backward reads, Q(W a), and the int8
+// copy the forward reads, once per forward call (one pass over the table; the (table, channel) or row absmax scales
+// computed inside). Inference without grad caches it.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -94,24 +94,6 @@ __device__ __forceinline__ float margin(const LP& p, const T* zr, int gt, int la
     if (p.fb) u -= ldf(zr + __ldg(p.fb + k));
     return u;
 }
-// The same from a z row staged in shared memory.
-__device__ __forceinline__ float margin_s(const LP& p, const float* zr, int gt, int lane) {
-    if (lane >= p.nap) return 0.f;
-    const int k = gt * p.nap + lane;
-    float u = zr[__ldg(p.fa + k)];
-    if (p.fb) u -= zr[__ldg(p.fb + k)];
-    return u;
-}
-
-// Stage rows [b0, b0 + rpc) of z in shared memory as float32 (zero beyond B).
-template <typename ZT>
-__device__ __forceinline__ void stage_z(const void* z, float* zs, size_t b0, int rpc, int B, int D) {
-    const ZT* zg = static_cast<const ZT*>(z);
-    const int n = rpc * D;
-    for (int k = threadIdx.x; k < n; k += blockDim.x) zs[k] = b0 + k / D < (size_t)B ? ldf(zg + b0 * D + k) : 0.f;
-    __syncthreads();
-}
-
 // The ladder of one table, team-wide, from this lane's margin u (lane j < nap holds probe j; other lanes: no probe).
 // Out, for this lane's probe: m = clamped margin, w = step weight (0 for no probe), cell = step cell, below = the
 // probes ranked below it (bit l = probe l), mmax = the largest clamped margin of the table.
@@ -136,34 +118,6 @@ __device__ __forceinline__ void ladder_ranks(float u, int lane, int nap, float& 
     mmax = mx;
 }
 
-// The step-weight threshold (forward only, variant b2): this lane's weight after pruning and merging. The step
-// weights are the gaps of the sorted margins, so the merged weights telescope: a kept step receives the gaps of the
-// dropped steps between the previous kept step and itself, i.e. its weight becomes m_j - m_pk (m_pk: the margin of
-// the previous kept step, 0 if none), and the highest kept step also those above it: m_max - m_pk. (The reference
-// sums the gaps one by one; the two agree up to float rounding.)
-__device__ __forceinline__ float prune_b2(float w, float m, unsigned below, float mmax, int lane, int nap, float tau) {
-    const int tb = threadIdx.x & 16;
-    const bool kept = lane < nap && w > 0.f && w >= tau;
-    const unsigned keptm = (__ballot_sync(FULL, kept) >> tb) & 0xFFFFu;
-    const unsigned kb = keptm & below;                    // kept probes ranked below this lane's
-    float mpk = 0.f;
-#pragma unroll 4
-    for (int l = 0; l < nap; ++l) {
-        const float ml = __shfl_sync(FULL, m, l, TW);
-        if ((kb >> l) & 1u) mpk = fmaxf(mpk, ml);
-    }
-    const bool top = (keptm & ~below & ~(1u << lane)) == 0u;
-    return kept ? (top ? mmax : m) - mpk : 0.f;
-}
-
-// Forward weight of this lane's step: the threshold, the power-of-two rounding, the dropout / validity scale.
-__device__ __forceinline__ float fwd_weight(const LP& p, float w, float m, unsigned below, float mmax, int lane,
-                                            float ks) {
-    if (p.tau > 0.f) w = prune_b2(w, m, below, mmax, lane, p.nap, p.tau);
-    if (p.shift_on) w = po2(w, p.shift_lo, p.shift_hi);
-    return w * ks;
-}
-
 // The steps the two teams of a warp read, as one mask over probe slots (bit j: either team has step j).
 __device__ __forceinline__ unsigned union_steps(bool mine) {
     const unsigned b = __ballot_sync(FULL, mine);
@@ -178,96 +132,252 @@ __device__ __forceinline__ float4 ldc(const T* row, int ch) {
 }
 
 
-// Write a team's accumulators (chunks lane + 16 i) as output row o (+ bias), or (split > 1) reduce the split teams'
-// partials through shared memory first (fixed order).
-template <int VEC, int CPL>
-__device__ __forceinline__ void write_out(const float (&acc)[CPL][4], float* part_s, float* o, const float* bias,
-                                          int d_out, int lane, int team, int split, int prt, bool live) {
-    const int nch = d_out / VEC;
-    if (split == 1) {
-        if (!live) return;
+// ------------------------------------------------------------------------------------------------------ forward
+
+// Compare-exchange of a sorting network on (clamped margin, probe bit): ascending margins. Ties are not ordered by
+// probe index: tied probes only reorder zero-weight steps, which the forward does not read (the backward ranks
+// stably). Generated (Batcher's odd-even merge sort pruned to n inputs, Waksman's 29-comparator network for 10) and
+// checked with the 0-1 principle.
+#define CX(a, b) { const bool s_ = v[a] > v[b]; const float lo_ = fminf(v[a], v[b]), hi_ = fmaxf(v[a], v[b]); \
+                   const unsigned ka_ = s_ ? k[b] : k[a], kb_ = s_ ? k[a] : k[b];                       \
+                   v[a] = lo_; v[b] = hi_; k[a] = ka_; k[b] = kb_; }
+template <int NM> __device__ __forceinline__ void sort_net(float (&v)[NM], unsigned (&k)[NM]);
+template <> __device__ __forceinline__ void sort_net<4>(float (&v)[4], unsigned (&k)[4]) {   // 5 compare-exchanges
+    CX(0, 1) CX(2, 3) CX(0, 2) CX(1, 3) CX(1, 2)
+}
+template <> __device__ __forceinline__ void sort_net<8>(float (&v)[8], unsigned (&k)[8]) {   // 19
+    CX(0, 1) CX(2, 3) CX(4, 5) CX(6, 7) CX(0, 2) CX(1, 3) CX(4, 6) CX(5, 7) CX(1, 2) CX(5, 6) CX(0, 4) CX(1, 5)
+    CX(2, 6) CX(3, 7) CX(2, 4) CX(3, 5) CX(1, 2) CX(3, 4) CX(5, 6)
+}
+template <> __device__ __forceinline__ void sort_net<10>(float (&v)[10], unsigned (&k)[10]) {   // 29
+    CX(0, 8) CX(1, 9) CX(2, 7) CX(3, 5) CX(4, 6) CX(0, 2) CX(1, 4) CX(5, 8) CX(7, 9) CX(0, 3) CX(2, 4) CX(5, 7)
+    CX(6, 9) CX(0, 1) CX(3, 6) CX(8, 9) CX(1, 5) CX(2, 3) CX(4, 8) CX(6, 7) CX(1, 2) CX(3, 5) CX(4, 6) CX(7, 8)
+    CX(2, 3) CX(4, 5) CX(6, 7) CX(3, 4) CX(5, 6)
+}
+template <> __device__ __forceinline__ void sort_net<12>(float (&v)[12], unsigned (&k)[12]) {   // 42
+    CX(0, 1) CX(2, 3) CX(4, 5) CX(6, 7) CX(8, 9) CX(10, 11) CX(0, 2) CX(1, 3) CX(4, 6) CX(5, 7) CX(8, 10)
+    CX(9, 11) CX(1, 2) CX(5, 6) CX(9, 10) CX(0, 4) CX(1, 5) CX(2, 6) CX(3, 7) CX(2, 4) CX(3, 5) CX(1, 2) CX(3, 4)
+    CX(5, 6) CX(9, 10) CX(0, 8) CX(1, 9) CX(2, 10) CX(3, 11) CX(4, 8) CX(5, 9) CX(6, 10) CX(7, 11) CX(2, 4)
+    CX(3, 5) CX(6, 8) CX(7, 9) CX(1, 2) CX(3, 4) CX(5, 6) CX(7, 8) CX(9, 10)
+}
+template <> __device__ __forceinline__ void sort_net<16>(float (&v)[16], unsigned (&k)[16]) {   // 63
+    CX(0, 1) CX(2, 3) CX(4, 5) CX(6, 7) CX(8, 9) CX(10, 11) CX(12, 13) CX(14, 15) CX(0, 2) CX(1, 3) CX(4, 6)
+    CX(5, 7) CX(8, 10) CX(9, 11) CX(12, 14) CX(13, 15) CX(1, 2) CX(5, 6) CX(9, 10) CX(13, 14) CX(0, 4) CX(1, 5)
+    CX(2, 6) CX(3, 7) CX(8, 12) CX(9, 13) CX(10, 14) CX(11, 15) CX(2, 4) CX(3, 5) CX(10, 12) CX(11, 13) CX(1, 2)
+    CX(3, 4) CX(5, 6) CX(9, 10) CX(11, 12) CX(13, 14) CX(0, 8) CX(1, 9) CX(2, 10) CX(3, 11) CX(4, 12) CX(5, 13)
+    CX(6, 14) CX(7, 15) CX(4, 8) CX(5, 9) CX(6, 10) CX(7, 11) CX(2, 4) CX(3, 5) CX(6, 8) CX(7, 9) CX(10, 12)
+    CX(11, 13) CX(1, 2) CX(3, 4) CX(5, 6) CX(7, 8) CX(9, 10) CX(11, 12) CX(13, 14)
+}
+#undef CX
+
+// The sorting network for nap probes: the smallest of 4, 8, 10, 12, 16 >= nap (the padding probes have margin 0 and
+// no cell bit, so they never make a step).
+__host__ __device__ constexpr int net_size(int nap) { return nap <= 4 ? 4 : nap <= 8 ? 8 : nap <= 10 ? 10 : nap <= 12 ? 12 : 16; }
+
+// Power-of-two step weight from the float's bits (= po2: the exponent rounded up when the mantissa is >= the float32
+// 2**0.5, clamped to [lo, hi]; below 2**(lo-1) zero).
+__device__ __forceinline__ float po2_bits(float w, float zero_below, int lo, int hi) {
+    if (!(w >= zero_below)) return 0.f;
+    const unsigned b = __float_as_uint(w);
+    int r = (int)(b >> 23) - 127 + ((b & 0x7FFFFFu) >= 0x3504F3u ? 1 : 0);
+    r = min(max(r, lo), hi);
+    return __uint_as_float((unsigned)(r + 127) << 23);
+}
+
+// One table's forward steps in registers, from its probe margins u (thread-per-table): clamp, sort ascending (the
+// network), step i = sorted position i: cell[i] = the probe bits of positions >= i (suffix OR), weight
+// w[i] = v_i - v_(i-1); then the threshold (b2 merge: a kept step's weight telescopes to v_i - v_(previous kept),
+// the highest kept step's to v_max - v_(previous kept)), the power-of-two rounding and the dropout / validity scale ks.
+// Returns the number of steps to read (w != 0).
+template <int NM>
+__device__ __forceinline__ int table_steps(const float (&u)[NM], int nap, float tau, int shift_on, float zero_below,
+                                           int lo, int hi, float ks, unsigned (&cell)[NM], float (&w)[NM]) {
+    float v[NM];
 #pragma unroll
-        for (int i = 0; i < CPL; ++i) {
-            const int ch = lane + TW * i;
-            if (ch < nch)
+    for (int j = 0; j < NM; ++j) { v[j] = j < nap ? fmaxf(u[j], 0.f) : 0.f; cell[j] = j < nap ? 1u << (nap - 1 - j) : 0u; }
+    sort_net<NM>(v, cell);
 #pragma unroll
-                for (int x = 0; x < VEC; ++x) o[ch * VEC + x] = acc[i][x] + (bias ? __ldg(bias + ch * VEC + x) : 0.f);
+    for (int i = NM - 2; i >= 0; --i) cell[i] |= cell[i + 1];
+#pragma unroll
+    for (int i = 0; i < NM; ++i) w[i] = v[i] - (i ? v[i - 1] : 0.f);
+    if (tau > 0.f) {
+        bool kept[NM], top[NM];
+        bool seen = false;
+#pragma unroll
+        for (int i = NM - 1; i >= 0; --i) { kept[i] = w[i] > 0.f && w[i] >= tau; top[i] = kept[i] && !seen; seen = seen || kept[i]; }
+        float mk = 0.f;
+#pragma unroll
+        for (int i = 0; i < NM; ++i) {
+            w[i] = kept[i] ? (top[i] ? v[NM - 1] : v[i]) - mk : 0.f;
+            mk = kept[i] ? v[i] : mk;
         }
-        return;
     }
+    int n = 0;
 #pragma unroll
-    for (int i = 0; i < CPL; ++i) {
-        const int ch = lane + TW * i;
-        if (ch < nch)
-#pragma unroll
-            for (int x = 0; x < VEC; ++x) part_s[team * d_out + ch * VEC + x] = acc[i][x];
+    for (int i = 0; i < NM; ++i) {
+        float x = w[i];
+        if (shift_on) x = po2_bits(x, zero_below, lo, hi);
+        w[i] = x * ks;
+        n += w[i] != 0.f ? 1 : 0;
     }
+    return n;
+}
+
+// Launch geometry of the row-major forward / deploy kernel.
+struct FG {
+    int S;          // samples per CTA
+    int TCS;        // tables of its group per CTA (the table split: ceil(tph / nsplit))
+    int TC;         // tables per round (S * TC <= threads)
+    int nsplit;     // CTAs per (group, sample block)
+    int nsb;        // sample blocks
+    int SW;         // stripe width (lanes) = d_out / VEC
+    int SP;         // stripes per sample
+    float* part;    // nsplit > 1: per-split partial outputs [nsplit, B, G, d_out]
+};
+
+// The float table reader of the training forward: VEC = 4 channels per lane (16-byte loads; 8 for bfloat16) or 1.
+// AFF: the rows are the latent table's, multiplied by the per-table affine multiplier here (= the effective table
+// W a, bit for bit; the multiplier of a group's tables stays in L1), so no effective table is written.
+template <typename WT, int VEC, bool AFF>
+struct FRead {
+    static constexpr int V = VEC;
+    const WT* W; const float* aff;
+    __device__ __forceinline__ float rowscale(int, int, int) const { return 1.f; }
+    __device__ __forceinline__ void acc(float (&a)[4], int gt0, int row, int c, float w, int nap, int d_out) const {
+        const WT* r = W + ((size_t)gt0 << nap) * d_out + (size_t)row * d_out;
+        const float* ap = AFF ? aff + (size_t)(gt0 + (row >> nap)) * d_out : nullptr;
+        if (VEC == 4) {
+            float4 x = ld4(r + 4 * c);
+            if (AFF) {
+                const float4 m = __ldg(reinterpret_cast<const float4*>(ap) + c);
+                x.x *= m.x; x.y *= m.y; x.z *= m.z; x.w *= m.w;
+            }
+            a[0] = fmaf(w, x.x, a[0]); a[1] = fmaf(w, x.y, a[1]); a[2] = fmaf(w, x.z, a[2]); a[3] = fmaf(w, x.w, a[3]);
+        } else {
+            float x = ldf(r + c);
+            if (AFF) x *= __ldg(ap + c);
+            a[0] = fmaf(w, x, a[0]);
+        }
+    }
+};
+
+// THE FORWARD (training and deployment; RD reads the rows). A CTA serves group g (CTAs ordered group-major: the
+// running CTAs read one group's tables, which stay in L2), S samples and the tables [sp * TCS, ...) of the group, in
+// rounds of TC tables:
+//   1. items: thread (s, t) gathers table t's nap margins of sample s, ranks them in registers (table_steps) and
+//      writes its steps as items (group-local row, weight) to shared memory, compacted per sample (a segmented
+//      scan of the counts: deterministic order -- tables ascending, then steps ascending);
+//   2. rows: the CTA's lanes form stripes of SW = d_out / VEC lanes (lane c owns channels [VEC c, VEC c + VEC));
+//      SP stripes per sample walk the sample's items i = sub, sub + SP, ... (one 16-byte load per lane per row, all
+//      lanes busy), accumulating in registers.
+// At the end the SP stripes' partials are summed in shared memory (fixed order) and written with the bias; with a
+// table split (few samples) per-split partials go to f.part and ladder_split_reduce sums them.
+template <typename ZT, typename RD, int NM>
+__global__ void __launch_bounds__(512) fwd_kernel(LP p, FG f, RD rd, float* __restrict__ out) {
+    extern __shared__ int2 smi[];                                  // items [S][TC * nap], then counts / scan scratch
+    const int tid = threadIdx.x, T = blockDim.x;
+    const int nap = p.nap, d_out = p.d_out, cap = f.TC * nap;
+    int* ns = reinterpret_cast<int*>(smi + (size_t)f.S * cap);     // [S] items per sample
+    int* wsum = ns + f.S;                                          // [T / 32] warp totals
+    const int per_g = f.nsb * f.nsplit;
+    const int bid = blockIdx.x;
+    const int g = bid / per_g, rem = bid - g * per_g;
+    const int sb = rem / f.nsplit, sp = rem - sb * f.nsplit;
+    const int b0 = sb * f.S;
+    const int t_lo = sp * f.TCS, t_hi = min(p.tph, t_lo + f.TCS);
+    const int gt0 = g * p.tph;
+    const ZT* zg = static_cast<const ZT*>(p.z);
+    // reading role
+    const int k = tid / f.SW, c = tid - k * f.SW;
+    const bool reader = k < f.S * f.SP;
+    const int rs = k / f.SP, rsub = k - rs * f.SP;
+    float a[4] = {0.f, 0.f, 0.f, 0.f};
+    const float zero_below = ldexpf(1.f, p.shift_lo - 1);
+    const int lane = tid & 31, wid = tid >> 5;
+
+    for (int t0 = t_lo; t0 < t_hi; t0 += f.TC) {
+        const int tcn = min(f.TC, t_hi - t0);
+        const int s = tid / tcn, tl = tid - s * tcn;
+        const int b = b0 + s, t = t0 + tl;
+        const bool task = s < f.S && b < p.B;
+        unsigned cell[NM]; float w[NM];
+        int cnt = 0;
+        if (task) {
+            const int gt = gt0 + t;
+            float ks = 1.f;
+            if (p.keep) ks = p.keep[(size_t)b * p.G * p.tph + gt] ? p.keep_scale : 0.f;
+            float u[NM];
+            const ZT* zr = zg + (size_t)b * p.D;
+            const int32_t* fa = p.fa + (size_t)gt * nap;
+#pragma unroll
+            for (int j = 0; j < NM; ++j) {
+                u[j] = 0.f;
+                if (j < nap) {
+                    u[j] = ldf(zr + __ldg(fa + j));
+                    if (p.fb) u[j] -= ldf(zr + __ldg(p.fb + (size_t)gt * nap + j));
+                }
+            }
+            if (ks != 0.f) cnt = table_steps<NM>(u, nap, p.tau, p.shift_on, zero_below, p.shift_lo, p.shift_hi, ks, cell, w);
+        }
+        // segmented (per sample) exclusive scan of the counts: warp scan, then the warps' totals
+        const int seg = s * tcn;
+        int x = cnt;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int y = __shfl_up_sync(FULL, x, d);
+            if (lane >= d && tid - d >= seg) x += y;
+        }
+        if (lane == 31) wsum[wid] = x;
+        __syncthreads();
+        int off = x - cnt;
+        for (int q = wid - 1; q >= 0 && q * 32 + 31 >= seg; --q) off += wsum[q];
+        if (task && cnt) {
+            int2* dst = smi + (size_t)s * cap + off;
+            int o = 0;
+#pragma unroll
+            for (int i = 0; i < NM; ++i)
+                if (w[i] != 0.f) dst[o++] = make_int2((t << nap) | (int)cell[i], __float_as_int(w[i] * rd.rowscale(gt0 + t, (int)cell[i], nap)));
+        }
+        if (s < f.S && tl == tcn - 1) ns[s] = off + cnt;
+        __syncthreads();
+        if (reader) {
+            const int n = ns[rs];
+            const int2* it = smi + (size_t)rs * cap;
+#pragma unroll 4
+            for (int i = rsub; i < n; i += f.SP) {
+                const int2 e = it[i];
+                rd.acc(a, gt0, e.x, c, __int_as_float(e.y), nap, d_out);
+            }
+        }
+        __syncthreads();
+    }
+    // partials of the SP stripes of each sample -> output (+ bias) or the split's partial
+    float* ps = reinterpret_cast<float*>(smi);                     // [S * SP][d_out] (the items are consumed)
+    constexpr int V = RD::V;
+    if (reader && c * V < d_out)
+#pragma unroll
+        for (int x = 0; x < V; ++x) ps[(size_t)k * d_out + c * V + x] = a[x];
     __syncthreads();
-    if (prt == 0 && live) {
-        for (int c = lane; c < d_out; c += TW) {
-            float y = 0.f;
-            for (int q = 0; q < split; ++q) y += part_s[(team + q) * d_out + c];
-            o[c] = y + (bias ? __ldg(bias + c) : 0.f);
-        }
+    for (int i = tid; i < f.S * d_out; i += T) {
+        const int s = i / d_out, ch = i - s * d_out, b = b0 + s;
+        if (b >= p.B) continue;
+        float y = 0.f;
+        for (int q = 0; q < f.SP; ++q) y += ps[(size_t)(s * f.SP + q) * d_out + ch];
+        const size_t o = ((size_t)b * p.G + g) * d_out + ch;
+        if (f.nsplit > 1) f.part[(size_t)sp * p.B * p.G * d_out + o] = y;
+        else out[o] = y + (p.bias ? __ldg(p.bias + (size_t)g * d_out + ch) : 0.f);
     }
 }
 
-// ------------------------------------------------------------------------------------------------------ forward
-
-template <typename ZT, typename WT, int VEC, int CPL>
-__global__ void __launch_bounds__(256) fwd_kernel(LP p, float* __restrict__ out, int split, int nrb) {
-    extern __shared__ float sm[];                    // z rows [rpc][D], then (split > 1) partials [NT][d_out]
-    const int lane = threadIdx.x & (TW - 1), team = threadIdx.x / TW, NT = blockDim.x / TW;
-    const int bid = blockIdx.x;
-    const int g = bid / nrb, rb = bid - g * nrb;
-    const int rpc = NT / split, rl = team / split, prt = team - rl * split;
-    const int b = rb * rpc + rl;
-    const int nap = p.nap, d_out = p.d_out, nch = d_out / VEC;
-    float* zs = sm;
-    stage_z<ZT>(p.z, zs, (size_t)rb * rpc, rpc, p.B, p.D);
-    float acc[CPL][4];
-#pragma unroll
-    for (int i = 0; i < CPL; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
-    const float* zr = zs + (size_t)rl * p.D;
-    const WT* Wg = static_cast<const WT*>(p.W);
-    const bool live = b < p.B;
-    // Warp-uniform loop (a sample beyond B reads its zero row; a dropped or out-of-range table gets weight 0).
-    for (int t0 = 0; t0 < p.tph; t0 += split) {
-        const int t = t0 + prt;
-        const bool tv = live && t < p.tph;
-        const int gt = g * p.tph + (t < p.tph ? t : 0);
-        float ks = tv ? 1.f : 0.f;
-        if (p.keep && tv) ks = p.keep[(size_t)b * p.G * p.tph + gt] ? p.keep_scale : 0.f;
-        float m, w, mmax; int cell; unsigned below;
-        ladder_ranks(margin_s(p, zr, gt, lane), lane, nap, m, w, cell, below, mmax);
-        w = fwd_weight(p, w, m, below, mmax, lane, ks);
-        const WT* Wt = Wg + ((size_t)gt << nap) * d_out;
-        unsigned um = union_steps(w != 0.f);
-        while (um) {
-            const int st = __ffs(um) - 1;
-            um &= um - 1;
-            const float ws = __shfl_sync(FULL, w, st, TW);
-            const int cs = __shfl_sync(FULL, cell, st, TW);
-            if (ws != 0.f) {
-                const WT* row = Wt + (unsigned)(cs * d_out);   // within one table: fits 32 bits
-#pragma unroll
-                for (int i = 0; i < CPL; ++i) {
-                    const int ch = lane + TW * i;
-                    if (ch < nch) {
-                        const float4 v = ldc<VEC>(row, ch);
-                        acc[i][0] = fmaf(ws, v.x, acc[i][0]);
-                        if (VEC == 4) {
-                            acc[i][1] = fmaf(ws, v.y, acc[i][1]);
-                            acc[i][2] = fmaf(ws, v.z, acc[i][2]);
-                            acc[i][3] = fmaf(ws, v.w, acc[i][3]);
-                        }
-                    }
-                }
-            }
-        }
+// Sum of the per-split partials (fixed order) + bias.
+__global__ void split_reduce_kernel(const float* __restrict__ part, const float* __restrict__ bias, float* __restrict__ out,
+                                    int64_t n, int nsplit, int G, int d_out) {
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
+        float y = 0.f;
+        for (int q = 0; q < nsplit; ++q) y += part[(size_t)q * n + i];
+        if (bias) y += __ldg(bias + (int)(i % ((int64_t)G * d_out)));
+        out[i] = y;
     }
-    write_out<VEC, CPL>(acc, sm + (size_t)rpc * p.D, out + ((size_t)b * p.G + g) * d_out,
-                        p.bias ? p.bias + (size_t)g * d_out : nullptr, d_out, lane, team, split, prt, live);
 }
 
 // ------------------------------------------------------------------------------------------------------ backward
@@ -283,6 +393,7 @@ struct BP {
     float* ga;                     // [G*tph, d_out] float32 (zeroed unless direct) or null
     int nchunk, chunk_rows;
     int direct;                    // 1: one chunk and a shared-memory gradient: write gW / ga directly
+    int fold;                      // 1: R is the latent table; its rows are multiplied by aff on the fly (= W a)
 };
 
 template <typename ZT, typename RT, typename LT, int VEC, int CPL, bool SMEM>
@@ -301,6 +412,16 @@ __global__ void __launch_bounds__(512) bwd_kernel(LP p, BP q) {
     const RT* Wt = static_cast<const RT*>(p.W) + ((size_t)gt << nap) * d_out;
     float* gEt = SMEM ? gEs : q.gE + ((size_t)gt << nap) * d_out;
     const int b_lo = chk * q.chunk_rows, b_hi = min(p.B, b_lo + q.chunk_rows);
+    float4 af[CPL];                                     // the folded affine multiplier of this lane's chunks
+#pragma unroll
+    for (int i = 0; i < CPL; ++i) {
+        const int ch = lane + TW * i;
+        af[i] = make_float4(1.f, 1.f, 1.f, 1.f);
+        if (q.fold && ch < nch) {
+            const float* ap = q.aff + (size_t)gt * d_out + ch * VEC;
+            af[i] = VEC == 4 ? __ldg(reinterpret_cast<const float4*>(ap)) : make_float4(__ldg(ap), 1.f, 1.f, 1.f);
+        }
+    }
     // Warp-uniform sample loop: the two teams of a warp take consecutive samples; one beyond the chunk idles.
     const int tw = team & 1;
     float u_next = 0.f;
@@ -349,7 +470,8 @@ __global__ void __launch_bounds__(512) bwd_kernel(LP p, BP q) {
                     for (int i = 0; i < CPL; ++i) {
                         const int ch = lane + TW * i;
                         if (ch < nch) {
-                            const float4 v = ldc<VEC>(row, ch);
+                            float4 v = ldc<VEC>(row, ch);
+                            if (q.fold) { v.x *= af[i].x; v.y *= af[i].y; v.z *= af[i].z; v.w *= af[i].w; }
                             pp = fmaf(v.x, gv[i].x, pp);
                             if (VEC == 4) { pp = fmaf(v.y, gv[i].y, pp); pp = fmaf(v.z, gv[i].z, pp); pp = fmaf(v.w, gv[i].w, pp); }
                             if (wqs != 0.f) {
@@ -579,90 +701,27 @@ __device__ __forceinline__ float4 ld4f(const int8_t* row, int ch) {
                        __uint_as_float(0x4B000000u | ((x >> 8) & 0xFu)) - b, __uint_as_float(0x4B000000u | (x >> 12)) - b);
 }
 
-// The inference read (row-major, like fwd_kernel) of the integer table. Per table and channel: with power-of-two step
-// weights an exact int32 sum of q << (e - e_lo) (the multiply is a shift), else the float sum of w q; then one multiply
-// by the (table, channel) scale (times 2^e_lo). With row scales the scale folds into each step's weight.
-template <typename ZT, int BITS, bool ROW, bool SHIFT, int CPL>
-__global__ void __launch_bounds__(256) deploy_kernel(LP p, DP dp, float* __restrict__ out, int split, int nrb) {
-    extern __shared__ float sm[];
-    const int lane = threadIdx.x & (TW - 1), team = threadIdx.x / TW, NT = blockDim.x / TW;
-    const int bid = blockIdx.x;
-    const int g = bid / nrb, rb = bid - g * nrb;
-    const int rpc = NT / split, rl = team / split, prt = team - rl * split;
-    const int b = rb * rpc + rl;
-    const int nap = p.nap, d_out = p.d_out, nch = d_out / 4;
-    const size_t rowbytes = (size_t)d_out * BITS / 8;
-    constexpr bool shift = SHIFT && !ROW;
-    float* zs = sm;
-    stage_z<ZT>(p.z, zs, (size_t)rb * rpc, rpc, p.B, p.D);
-    float acc[CPL][4];
-#pragma unroll
-    for (int i = 0; i < CPL; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
-    const float* zr = zs + (size_t)rl * p.D;
-    const bool live = b < p.B;
-    const float lo2 = ldexpf(1.f, p.shift_lo);
-    for (int t0 = 0; t0 < p.tph; t0 += split) {
-        const int t = t0 + prt;
-        const bool tv = live && t < p.tph;
-        const int gt = g * p.tph + (t < p.tph ? t : 0);
-        float m, w, mmax; int cell; unsigned below;
-        ladder_ranks(margin_s(p, zr, gt, lane), lane, nap, m, w, cell, below, mmax);
-        w = fwd_weight(p, w, m, below, mmax, lane, tv ? 1.f : 0.f);
-        int e = 0;
-        if (shift && w != 0.f) { int ee; frexpf(w, &ee); e = ee - 1 - p.shift_lo; }   // w = 2^(e + lo)
-        float ta[CPL][4];
-        int ti[CPL][4];
-#pragma unroll
-        for (int i = 0; i < CPL; ++i)
-#pragma unroll
-            for (int x = 0; x < 4; ++x) { ta[i][x] = 0.f; ti[i][x] = 0; }
-        const int8_t* qt = dp.q + ((size_t)gt << nap) * rowbytes;
-        unsigned um = union_steps(w != 0.f);
-        while (um) {
-            const int st = __ffs(um) - 1;
-            um &= um - 1;
-            const float ws = __shfl_sync(FULL, w, st, TW);
-            const int cs = __shfl_sync(FULL, cell, st, TW);
-            const int es = __shfl_sync(FULL, e, st, TW);
-            if (ws != 0.f) {
-                const int8_t* row = qt + (unsigned)(cs * (int)rowbytes);
-                const float wr = ROW ? ws * __ldg(dp.s + ((size_t)gt << nap) + cs) : ws;
-#pragma unroll
-                for (int i = 0; i < CPL; ++i) {
-                    const int ch = lane + TW * i;
-                    if (ch < nch) {
-                        if (shift) {
-                            const int4 qi = ld4q<BITS>(row, ch);
-                            ti[i][0] += qi.x << es; ti[i][1] += qi.y << es; ti[i][2] += qi.z << es; ti[i][3] += qi.w << es;
-                        } else {
-                            const float4 qf = ld4f<BITS>(row, ch);
-                            ta[i][0] = fmaf(wr, qf.x, ta[i][0]); ta[i][1] = fmaf(wr, qf.y, ta[i][1]);
-                            ta[i][2] = fmaf(wr, qf.z, ta[i][2]); ta[i][3] = fmaf(wr, qf.w, ta[i][3]);
-                        }
-                    }
-                }
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < CPL; ++i) {
-            const int ch = lane + TW * i;
-            if (ch < nch) {
-                if (ROW) {
-#pragma unroll
-                    for (int x = 0; x < 4; ++x) acc[i][x] += ta[i][x];
-                } else {
-                    const float4 s4 = __ldg(reinterpret_cast<const float4*>(dp.s + (size_t)gt * d_out) + ch);
-                    const float sv[4] = {s4.x, s4.y, s4.z, s4.w};
-#pragma unroll
-                    for (int x = 0; x < 4; ++x)
-                        acc[i][x] = fmaf(shift ? sv[x] * lo2 : sv[x], shift ? (float)ti[i][x] : ta[i][x], acc[i][x]);
-                }
-            }
-        }
+// The integer table reader of the deployment (fwd_kernel with RD = QRead): 4 channels per lane (int8: one 32-bit
+// load, int4: one 16-bit load). Row scales fold into the item's weight when the items are built; (table, channel)
+// scales multiply the row's 4 values (one cached 16-byte load). With power-of-two step weights the products w q are
+// exact (the multiply is a shift), so only the scale and the sums round.
+template <int BITS, bool ROW>
+struct QRead {
+    static constexpr int V = 4;
+    const int8_t* q; const float* s;
+    __device__ __forceinline__ float rowscale(int gt, int cell, int nap) const {
+        return ROW ? __ldg(s + ((size_t)gt << nap) + cell) : 1.f;
     }
-    write_out<4, CPL>(acc, sm + (size_t)rpc * p.D, out + ((size_t)b * p.G + g) * d_out,
-                      p.bias ? p.bias + (size_t)g * d_out : nullptr, d_out, lane, team, split, prt, live);
-}
+    __device__ __forceinline__ void acc(float (&a)[4], int gt0, int row, int c, float w, int nap, int d_out) const {
+        const int8_t* r = q + (((size_t)gt0 << nap) + row) * (size_t)(d_out * BITS / 8);
+        float4 x = ld4f<BITS>(r, c);
+        if (!ROW) {
+            const float4 sc = __ldg(reinterpret_cast<const float4*>(s + (size_t)(gt0 + (row >> nap)) * d_out) + c);
+            x.x *= sc.x; x.y *= sc.y; x.z *= sc.z; x.w *= sc.w;
+        }
+        a[0] = fmaf(w, x.x, a[0]); a[1] = fmaf(w, x.y, a[1]); a[2] = fmaf(w, x.z, a[2]); a[3] = fmaf(w, x.w, a[3]);
+    }
+};
 
 template <typename K>
 void set_smem(K k, size_t bytes) {
@@ -729,37 +788,149 @@ std::vector<torch::Tensor> ladder_prep(torch::Tensor W, c10::optional<torch::Ten
     return {E, Q, S};
 }
 
+// Launch geometry of the row-major forward (see fwd_kernel): threads (0: auto), table split (0: auto), samples per CTA
+// (0: auto). Auto: as many samples per CTA as one round of item builders and the stripes allow; with too few CTAs for
+// the GPU (fewer than 2 per SM: small batches) first fewer samples per CTA, then a table split.
+FG fwd_geometry(int B, int G, int tph, int nap, int d_out, int vec, int64_t threads, int64_t split, int64_t samples,
+                int& T, size_t& smem) {
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    // auto: 512 threads (one CTA per SM by registers, the largest L1 share) for large batches, 256 for small ones
+    T = threads > 0 ? (int)threads : ((int64_t)B * G >= 8LL * sms ? 512 : 256);
+    const int SW = d_out / vec;
+    if (T < SW) T = (SW + 31) / 32 * 32;
+    TORCH_CHECK(T % 32 == 0 && T <= 512, "fwd threads: a multiple of 32, at most 512");
+    const int nstripe = T / SW;
+    const int64_t target = 2LL * sms;
+    auto samples_for = [&](int sp) {
+        const int TCS = (tph + sp - 1) / sp, TC = std::min(TCS, T);
+        int S = std::min(T / TC, nstripe);
+        if (samples > 0) S = std::min<int>(S, (int)samples);
+        return std::max(1, std::min(S, std::max(1, B)));
+    };
+    int sp = split > 0 ? (int)std::min<int64_t>(split, tph) : 1;
+    int S = samples_for(sp);
+    if (split <= 0) {
+        auto ctas = [&](int S_, int sp_) { return (int64_t)G * ((B + S_ - 1) / S_) * sp_; };
+        while (ctas(S, sp) < target && S > 1) S = (S + 1) / 2;
+        while (ctas(S, sp) < target && sp < tph) { sp *= 2; S = std::min(S, samples_for(sp)); }
+        sp = std::min(sp, tph);
+    }
+    FG f{};
+    f.nsplit = sp;
+    f.TCS = (tph + sp - 1) / sp;
+    f.nsplit = (tph + f.TCS - 1) / f.TCS;                 // no empty splits
+    f.TC = std::min(f.TCS, T);
+    f.S = std::max(1, std::min(S, T / f.TC));
+    f.nsb = (B + f.S - 1) / f.S;
+    f.SW = SW;
+    f.SP = std::max(1, nstripe / f.S);
+    const size_t items = (size_t)f.S * f.TC * nap * sizeof(int2), parts = (size_t)f.S * f.SP * d_out * sizeof(float);
+    smem = (std::max(items, parts) + sizeof(int) * (f.S + T / 32) + 15) / 16 * 16;
+    return f;
+}
+
+template <typename K, typename RD>
+void launch_fwd(K k, int grid, int T, size_t smem, const LP& p, const FG& f, float* out, RD rd) {
+    set_smem(k, smem);
+    k<<<grid, T, smem, at::cuda::getCurrentCUDAStream()>>>(p, f, rd, out);
+}
+
+void split_reduce(const torch::Tensor& part, const float* bias, torch::Tensor& out, int nsplit, int G, int d_out) {
+    const int64_t n = out.numel();
+    const int blocks = (int)std::min<int64_t>((n + 255) / 256, 4096);
+    split_reduce_kernel<<<blocks, 256, 0, at::cuda::getCurrentCUDAStream()>>>(part.data_ptr<float>(), bias,
+                                                                            out.data_ptr<float>(), n, nsplit, G, d_out);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // Training forward on the table the read uses (latent or effective). Returns out [B, G, d_out] float32.
 torch::Tensor ladder_fwd(torch::Tensor z, torch::Tensor fa, c10::optional<torch::Tensor> fb, torch::Tensor W,
-                         c10::optional<torch::Tensor> keep, double keep_scale, double tau, int64_t shift_levels,
+                         c10::optional<torch::Tensor> fold_aff, c10::optional<torch::Tensor> keep, double keep_scale, double tau, int64_t shift_levels,
                          int64_t shift_exp_max, c10::optional<torch::Tensor> bias, int64_t G, int64_t tph, int64_t nap,
-                         int64_t teams, int64_t split) {
+                         int64_t threads, int64_t split, int64_t samples) {
     const c10::cuda::CUDAGuard guard(z.device());
     LP p = make_lp(z, fa, fb, nap, G, tph);
     TORCH_CHECK(W.is_contiguous() && W.dim() == 2 && W.size(0) == (G * tph) << nap, "W: contiguous [G*tph*K, d_out]");
     TORCH_CHECK(W.scalar_type() == torch::kFloat32 || W.scalar_type() == torch::kBFloat16, "W: float32 or bfloat16");
     p.W = W.data_ptr(); p.d_out = W.size(1);
+    TORCH_CHECK(p.d_out >= 1 && p.d_out <= 256, "d_out in [1, 256]");
     if (keep.has_value()) { TORCH_CHECK(keep->scalar_type() == torch::kBool && keep->is_contiguous(), "keep bool"); p.keep = reinterpret_cast<const uint8_t*>(keep->data_ptr()); }
     p.keep_scale = (float)keep_scale; p.tau = (float)tau;
     set_shift(p, shift_levels, shift_exp_max);
     if (bias.has_value()) { TORCH_CHECK(bias->scalar_type() == torch::kFloat32 && bias->is_contiguous(), "bias float32"); p.bias = bias->data_ptr<float>(); }
-    TORCH_CHECK(teams >= 2 && teams % 2 == 0 && teams * TW <= 256 && split >= 1 && teams % split == 0, "bad teams / split");
-    int vec, cpl;
-    layout(p.d_out, vec, cpl);
-    TORCH_CHECK(cpl <= 4 || vec == 1, "d_out too large");
+    const int vec = p.d_out % 4 == 0 ? 4 : 1;
+    const float* ap = nullptr;
+    if (fold_aff.has_value()) {
+        TORCH_CHECK(fold_aff->scalar_type() == torch::kFloat32 && fold_aff->is_contiguous() && fold_aff->numel() == G * tph * p.d_out, "aff float32 [G*tph, d_out]");
+        ap = fold_aff->data_ptr<float>();
+    }
     auto out = torch::empty({p.B, G, p.d_out}, z.options().dtype(torch::kFloat32));
     if (p.B == 0) return out;
-    const int rpc = teams / split, nrb = (p.B + rpc - 1) / rpc;
-    const int grid = (int)G * nrb, threads = (int)teams * TW;
-    const size_t smem = sizeof(float) * ((size_t)rpc * p.D + (split > 1 ? teams * p.d_out : 0));
-    auto s = at::cuda::getCurrentCUDAStream();
+    int T; size_t smem;
+    FG f = fwd_geometry(p.B, (int)G, (int)tph, (int)nap, p.d_out, vec, threads, split, samples, T, smem);
+    torch::Tensor part;
+    if (f.nsplit > 1) { part = torch::empty({f.nsplit, p.B, G, p.d_out}, out.options()); f.part = part.data_ptr<float>(); }
+    const int grid = (int)G * f.nsb * f.nsplit;
     const bool zb = z.scalar_type() == torch::kBFloat16, wb = W.scalar_type() == torch::kBFloat16;
-#define LF(K) { auto k = K; set_smem(k, smem); k<<<grid, threads, smem, s>>>(p, out.data_ptr<float>(), (int)split, nrb); }
-#define FWD(ZT, WT) { if (vec == 4) { if (cpl == 1) LF((fwd_kernel<ZT, WT, 4, 1>)) else if (cpl == 2) LF((fwd_kernel<ZT, WT, 4, 2>)) else LF((fwd_kernel<ZT, WT, 4, 4>)) } \
-                      else { if (cpl == 1) LF((fwd_kernel<ZT, WT, 1, 1>)) else if (cpl == 2) LF((fwd_kernel<ZT, WT, 1, 2>)) else if (cpl == 4) LF((fwd_kernel<ZT, WT, 1, 4>)) else LF((fwd_kernel<ZT, WT, 1, 16>)) } }
-    if (zb) { if (wb) FWD(__nv_bfloat16, __nv_bfloat16) else FWD(__nv_bfloat16, float) }
-    else { if (wb) FWD(float, __nv_bfloat16) else FWD(float, float) }
+    const int nm = net_size((int)nap);
+    float* o = out.data_ptr<float>();
+#define LA(ZT, WT, V, NM, A) launch_fwd(fwd_kernel<ZT, FRead<WT, V, A>, NM>, grid, T, smem, p, f, o, FRead<WT, V, A>{static_cast<const WT*>(p.W), ap})
+#define LF(ZT, WT, V, NM) (ap ? LA(ZT, WT, V, NM, true) : LA(ZT, WT, V, NM, false))
+#define FN(ZT, WT, V) { if (nm == 4) LF(ZT, WT, V, 4); else if (nm == 8) LF(ZT, WT, V, 8); else if (nm == 10) LF(ZT, WT, V, 10); \
+                        else if (nm == 12) LF(ZT, WT, V, 12); else LF(ZT, WT, V, 16); }
+#define FV(ZT, WT) { if (vec == 4) FN(ZT, WT, 4) else FN(ZT, WT, 1) }
+    if (zb) { if (wb) FV(__nv_bfloat16, __nv_bfloat16) else FV(__nv_bfloat16, float) }
+    else { if (wb) FV(float, __nv_bfloat16) else FV(float, float) }
+#undef FV
+#undef FN
+#undef LF
+#undef LA
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (f.nsplit > 1) split_reduce(part, p.bias, out, f.nsplit, (int)G, p.d_out);
+    return out;
+}
+
+// Read of an integer table (the deployment's int8 / packed int4 table, or the training forward's int8 copy of the
+// quantised effective table, with keep flags). Returns [B, G, d_out] float32.
+torch::Tensor ladder_deploy_fwd(torch::Tensor z, torch::Tensor fa, c10::optional<torch::Tensor> fb, torch::Tensor qtab,
+                                torch::Tensor scale, int64_t bits, int64_t row, c10::optional<torch::Tensor> bias,
+                                c10::optional<torch::Tensor> keep, double keep_scale, double tau, int64_t shift_levels, int64_t shift_exp_max, int64_t G, int64_t tph,
+                                int64_t nap, int64_t d_out, int64_t threads, int64_t split, int64_t samples) {
+    const c10::cuda::CUDAGuard guard(z.device());
+    LP p = make_lp(z, fa, fb, nap, G, tph);
+    TORCH_CHECK(bits == 8 || bits == 4, "bits 8 or 4");
+    TORCH_CHECK(d_out % 4 == 0 && d_out <= 256, "the deploy kernel takes d_out a multiple of 4, at most 256");
+    TORCH_CHECK(qtab.is_contiguous() && qtab.numel() == ((G * tph) << nap) * d_out * bits / 8, "qtable size");
+    TORCH_CHECK(scale.scalar_type() == torch::kFloat32 && scale.is_contiguous(), "scale float32");
+    TORCH_CHECK(scale.numel() == (row ? (G * tph) << nap : G * tph * d_out), "scale size");
+    if (bias.has_value()) { TORCH_CHECK(bias->scalar_type() == torch::kFloat32 && bias->is_contiguous(), "bias float32"); p.bias = bias->data_ptr<float>(); }
+    if (keep.has_value()) { TORCH_CHECK(keep->scalar_type() == torch::kBool && keep->is_contiguous(), "keep bool"); p.keep = reinterpret_cast<const uint8_t*>(keep->data_ptr()); }
+    p.keep_scale = (float)keep_scale;
+    p.tau = (float)tau; p.d_out = (int)d_out;
+    set_shift(p, shift_levels, shift_exp_max);
+    auto out = torch::empty({p.B, G, d_out}, z.options().dtype(torch::kFloat32));
+    if (p.B == 0) return out;
+    int T; size_t smem;
+    FG f = fwd_geometry(p.B, (int)G, (int)tph, (int)nap, p.d_out, 4, threads, split, samples, T, smem);
+    torch::Tensor part;
+    if (f.nsplit > 1) { part = torch::empty({f.nsplit, p.B, G, p.d_out}, out.options()); f.part = part.data_ptr<float>(); }
+    const int grid = (int)G * f.nsb * f.nsplit;
+    const int8_t* qp = reinterpret_cast<const int8_t*>(qtab.data_ptr());
+    const float* sp = scale.data_ptr<float>();
+    const int nm = net_size((int)nap);
+    float* o = out.data_ptr<float>();
+#define LQ(ZT, BI, RO, NM) launch_fwd(fwd_kernel<ZT, QRead<BI, RO>, NM>, grid, T, smem, p, f, o, QRead<BI, RO>{qp, sp})
+#define QN(ZT, BI, RO) { if (nm == 4) LQ(ZT, BI, RO, 4); else if (nm == 8) LQ(ZT, BI, RO, 8); else if (nm == 10) LQ(ZT, BI, RO, 10); \
+                         else if (nm == 12) LQ(ZT, BI, RO, 12); else LQ(ZT, BI, RO, 16); }
+#define QR(ZT, BI) { if (row) QN(ZT, BI, true) else QN(ZT, BI, false) }
+#define QB(ZT) { if (bits == 8) QR(ZT, 8) else QR(ZT, 4) }
+    if (z.scalar_type() == torch::kBFloat16) QB(__nv_bfloat16) else QB(float)
+#undef QB
+#undef QR
+#undef QN
+#undef LQ
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (f.nsplit > 1) split_reduce(part, p.bias, out, f.nsplit, (int)G, p.d_out);
     return out;
 }
 
@@ -768,7 +939,7 @@ torch::Tensor ladder_fwd(torch::Tensor z, torch::Tensor fa, c10::optional<torch:
 // gradient (float atomics), 3 global vector reductions. Returns {gz [B, D] float32, gW (latent dtype), ga [G*tph, d_out]
 // (or undefined)}.
 std::vector<torch::Tensor> ladder_bwd(torch::Tensor go, torch::Tensor z, torch::Tensor fa, c10::optional<torch::Tensor> fb,
-                                      torch::Tensor R, torch::Tensor Wlat, c10::optional<torch::Tensor> aff,
+                                      torch::Tensor R, torch::Tensor Wlat, c10::optional<torch::Tensor> aff, bool fold,
                                       c10::optional<torch::Tensor> keep, double keep_scale, int64_t shift_levels,
                                       int64_t shift_exp_max, int64_t G, int64_t tph, int64_t nap, int64_t teams,
                                       int64_t nchunk, int64_t smem_limit, int64_t mode) {
@@ -794,6 +965,8 @@ std::vector<torch::Tensor> ladder_bwd(torch::Tensor go, torch::Tensor z, torch::
     const bool use_smem = mode == 2 && (int64_t)smem <= smem_limit;
     q.direct = use_smem && q.nchunk == 1;
     q.go = go.data_ptr<float>();
+    TORCH_CHECK(!fold || (aff.has_value() && R.data_ptr() == Wlat.data_ptr()), "fold: R is the latent table, aff given");
+    q.fold = fold ? 1 : 0;
     auto f32 = z.options().dtype(torch::kFloat32);
     auto gz = torch::zeros({p.B, p.D}, f32);
     auto gW = torch::empty(Wlat.sizes(), Wlat.options());
@@ -857,41 +1030,6 @@ torch::Tensor ladder_tv_bwd(torch::Tensor W, int64_t nap, double scale) {
     else tv_bwd_kernel<float><<<blocks, threads, 0, s>>>(W.data_ptr<float>(), g.data_ptr<float>(), n, (int)nap, d_out, (float)scale);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return g;
-}
-
-// Inference read of the deployed (int8 / int4) table. Returns [B, G, d_out] float32.
-torch::Tensor ladder_deploy_fwd(torch::Tensor z, torch::Tensor fa, c10::optional<torch::Tensor> fb, torch::Tensor qtab,
-                                torch::Tensor scale, int64_t bits, int64_t row, c10::optional<torch::Tensor> bias,
-                                double tau, int64_t shift_levels, int64_t shift_exp_max, int64_t G, int64_t tph,
-                                int64_t nap, int64_t d_out, int64_t teams, int64_t split) {
-    const c10::cuda::CUDAGuard guard(z.device());
-    LP p = make_lp(z, fa, fb, nap, G, tph);
-    TORCH_CHECK(bits == 8 || bits == 4, "bits 8 or 4");
-    TORCH_CHECK(d_out % 4 == 0 && d_out <= 256, "the deploy kernel takes d_out a multiple of 4, at most 256");
-    TORCH_CHECK(qtab.is_contiguous() && qtab.numel() == ((G * tph) << nap) * d_out * bits / 8, "qtable size");
-    TORCH_CHECK(scale.scalar_type() == torch::kFloat32 && scale.is_contiguous(), "scale float32");
-    DP dp{};
-    dp.q = reinterpret_cast<const int8_t*>(qtab.data_ptr()); dp.s = scale.data_ptr<float>();
-    if (bias.has_value()) p.bias = bias->data_ptr<float>();
-    p.tau = (float)tau; p.d_out = (int)d_out;
-    set_shift(p, shift_levels, shift_exp_max);
-    TORCH_CHECK(teams >= 2 && teams % 2 == 0 && teams * TW <= 256 && split >= 1 && teams % split == 0, "bad teams / split");
-    int vec, cpl;
-    layout((int)d_out, vec, cpl);
-    auto out = torch::empty({p.B, G, d_out}, z.options().dtype(torch::kFloat32));
-    if (p.B == 0) return out;
-    const int rpc = teams / split, nrb = (p.B + rpc - 1) / rpc;
-    const int grid = (int)G * nrb, threads = (int)teams * TW;
-    const size_t smem = sizeof(float) * ((size_t)rpc * p.D + (split > 1 ? teams * d_out : 0));
-    auto s = at::cuda::getCurrentCUDAStream();
-    const bool zb = z.scalar_type() == torch::kBFloat16;
-#define LD(K) { auto k = K; set_smem(k, smem); k<<<grid, threads, smem, s>>>(p, dp, out.data_ptr<float>(), (int)split, nrb); }
-#define DEP_C(ZT, BI, RO, SH) { if (cpl == 1) LD((deploy_kernel<ZT, BI, RO, SH, 1>)) else if (cpl == 2) LD((deploy_kernel<ZT, BI, RO, SH, 2>)) else LD((deploy_kernel<ZT, BI, RO, SH, 4>)) }
-#define DEP_R(ZT, BI) { if (row) DEP_C(ZT, BI, true, false) else if (p.shift_on) DEP_C(ZT, BI, false, true) else DEP_C(ZT, BI, false, false) }
-#define DEP_B(ZT) { if (bits == 8) DEP_R(ZT, 8) else DEP_R(ZT, 4) }
-    if (zb) DEP_B(__nv_bfloat16) else DEP_B(float)
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return out;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

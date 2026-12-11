@@ -134,11 +134,10 @@ class DeployedLadderLUT(LadderBase):
         z = x.reshape(B, -1)
         z = (z if z.dtype in (torch.float32, torch.bfloat16) else z.float()).contiguous()
         spec, kn = self.spec, self.knobs
-        teams, split = fl.fwd_launch(kn.deploy_teams, kn.deploy_split, B, spec.n_groups, z.shape[1], spec.d_out,
-                                     x.device)
         sl, se = self.shift or (0, 0)
         y = ext.ladder_deploy_fwd(z, self._fa32, self._fb32, self.qtable, self.scale, self.bits,
                                   1 if self.quant_gran == "row" else 0,
-                                  self.bias if self.table_affine else None, float(self.prune_tau), sl, se,
-                                  spec.n_groups, spec.tph, spec.nap, spec.d_out, teams, split)
+                                  self.bias if self.table_affine else None, None, 1.0, float(self.prune_tau), sl, se,
+                                  spec.n_groups, spec.tph, spec.nap, spec.d_out, kn.deploy_threads,
+                                  kn.deploy_split, kn.deploy_samples)
         return self._route(y, x).to(x.dtype)

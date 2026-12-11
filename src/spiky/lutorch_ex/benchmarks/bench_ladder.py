@@ -14,9 +14,10 @@ Columns: ``fwd`` / ``bwd`` / ``step`` ms (CUDA events; the median over rounds of
 backward includes everything autograd runs for the cartridge), ``peak MiB`` (the training step's peak allocation above
 what is allocated before it), ``reads`` / ``active`` (table rows read per (sample, table) by the forward, and the rows
 the unpruned ladder would read, measured on the benchmark's input -- a trained model's inputs give other counts),
-``fwd GB/s`` (row bytes the forward reads per second: B x tables x kept x reads x d_out x bytes per value) and its
-fraction of the device's peak DRAM bandwidth. The forward's rows come mostly from L2 (one group's tables are resident
-at a time), so the fraction can approach or exceed 1.
+``logical GB/s`` (the row bytes the forward's loads request per second: B x tables x kept x reads x d_out x bytes
+per value read). It is not DRAM traffic: one group's tables (12.6 MB in float32) stay resident in L2 while the CTAs of
+that group run, so most rows come from L2 (and L1), and the figure can exceed the DRAM peak several times. DRAM bytes
+need Nsight Compute counters (not measured here); compare the figure with the GPU's L2 bandwidth instead.
 
 Output: a table on stdout and ``<out>.json`` / ``<out>.csv``. The header names the GPU and warns when nvidia-smi shows
 it busy before the run (another process's utilisation or memory): such numbers are indicative only.
@@ -226,8 +227,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
         sys.exit("bench_ladder needs a CUDA GPU")
+    state = gpu_state(a.device)                     # before anything of ours runs: no CUDA context of ours yet
     torch.cuda.set_device(a.device)
-    state = gpu_state(a.device)                     # before anything of ours runs
     props = torch.cuda.get_device_properties(a.device)
     peak_bw = peak_dram_bandwidth(a.device)
     reps = a.reps or (5 if a.quick else 20)
@@ -252,13 +253,12 @@ def main(argv=None):
         if fwd and reads is not None:
             gbps = B * spec.n_tables * keep * reads * spec.d_out * bytes_per_value / (fwd * 1e-3) / 1e9
         row = dict(section=section, impl=impl, option=option, B=B, fwd_ms=fwd, bwd_ms=bwd, step_ms=step,
-                   peak_mib=peak, reads=reads, active=active, fwd_gbps=gbps,
-                   fwd_pct_peak=None if (gbps is None or peak_bw is None) else 100 * gbps * 1e9 / peak_bw)
+                   peak_mib=peak, reads=reads, active=active, fwd_logical_gbps=gbps)
         rows.append(row)
         f = lambda v, p=3: "-" if v is None else f"{v:.{p}f}"
         print(f"  {section:5s} {impl:9s} {option:34s} B={B:6d}  fwd {f(fwd):>7s}  bwd {f(bwd):>7s}  step "
               f"{f(step):>7s} ms  peak {f(peak, 0):>6s} MiB  reads {f(reads, 2):>5s}/{f(active, 2):>5s}  "
-              f"{f(gbps, 0):>5s} GB/s ({f(row['fwd_pct_peak'], 0)}% peak)", flush=True)
+              f"{f(gbps, 0):>5s} logical GB/s", flush=True)
 
     # ---- training
     print("training (train mode, forward + backward):")
@@ -279,7 +279,9 @@ def main(argv=None):
             x = x32.bfloat16() if opts.get("input") == "bf16" else x32
             st = c.read_stats(x32[:4096])
             fwd, bwd, step, peak = train_timings(c, x, reps)
-            bpv = 2 if opts.get("latent") == "bf16" and not (opts.get("table_affine") or opts.get("table_quant")) else 4
+            # bytes per value the forward reads: the int8 copy of a quantised table, else the latent table (the
+            # affine multiplier is folded into the reads)
+            bpv = 1 if opts.get("table_quant") else 2 if opts.get("latent") == "bf16" else 4
             add("train", "fused", name, B, fwd, bwd, step, peak, st["read"], st["active"], bpv,
                 keep=1.0 - opts.get("table_dropout_rate", 0.0))
             del c

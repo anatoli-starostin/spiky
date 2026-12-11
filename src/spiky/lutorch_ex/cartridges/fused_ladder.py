@@ -65,23 +65,24 @@ class FusedLadderLUT(LadderBase):
         aff = self.aff_mult.float().contiguous() if self.table_affine else None
         bias = self.bias_sum(torch.float32).contiguous() if self.table_affine else None
         if not torch.is_grad_enabled() and (self.table_affine or self.table_quant):
-            cfg["R"] = self._cached_effective_table(aff)
+            cfg["tables"] = self._cached_effective_table(aff)
         y = fl.FusedLadder.apply(z, self.weights, aff, bias, self._fa32, self._fb32, self._keep_flags(B, x.device),
                                  cfg)
         return self._route(y, x).to(x.dtype)
 
     def _cached_effective_table(self, aff):
-        """Inference (no grad): the effective table Q(W a) of the current parameters, kept between calls and rebuilt
-        when a parameter or an option changes (keyed on the tensors' version counters)."""
+        """Inference (no grad): the effective table Q(W a) of the current parameters (and, quantised, its int8 copy and
+        scales), kept between calls and rebuilt when a parameter or an option changes (keyed on the tensors' version
+        counters)."""
         key = (self.weights.data_ptr(), self.weights._version, self.weights.dtype,
                None if aff is None else (self.aff_mult.data_ptr(), self.aff_mult._version),
                self.quant_bits, self.quant_gran)
         cache = getattr(self, "_eff_cache", None)
         if cache is None or cache[0] != key:
             spec = self.spec
-            R = fl.effective_table(self.weights.reshape(-1, spec.d_out), aff, spec.n_groups * spec.tph, spec.nap,
-                                   self.quant_bits or 0, self.quant_gran)
-            self._eff_cache = cache = (key, R)
+            tabs = fl.effective_table(self.weights.reshape(-1, spec.d_out), aff, spec.n_groups * spec.tph, spec.nap,
+                                      self.quant_bits or 0, self.quant_gran)
+            self._eff_cache = cache = (key, tabs)
         return cache[1]
 
     def cell_tv(self) -> torch.Tensor:
