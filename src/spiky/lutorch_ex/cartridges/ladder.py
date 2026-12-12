@@ -44,7 +44,7 @@ class LadderLUT(ReferenceForward, LadderBase):
             dt = torch.int64
         tau, frac = self._prune_args()
         y = lm.ladder_read(u, self.effective_tables(), keep=keep, tau=tau, shift=self.shift,
-                           index_dtype=dt, frac=frac)
+                           index_dtype=dt, frac=frac, counts=self._visit_buffer())
         if self.table_affine:
             y = y + self.bias_sum(y.dtype)
         return self._route(y, x)

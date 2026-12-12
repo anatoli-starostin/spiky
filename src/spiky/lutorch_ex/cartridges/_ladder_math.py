@@ -195,12 +195,13 @@ def fake_quant_tables(v: torch.Tensor, bits: int, gran: str) -> torch.Tensor:
 
 def ladder_read(u: torch.Tensor, W: torch.Tensor, *, keep: Optional[torch.Tensor] = None, tau: float = 0.0,
                 shift: Optional[Tuple[int, int]] = None, index_dtype: torch.dtype = torch.int64,
-                frac: float = 0.0) -> torch.Tensor:
+                frac: float = 0.0, counts: Optional[torch.Tensor] = None) -> torch.Tensor:
     """The reference read: ``u [B, G, tph, k]`` margins, ``W [G, tph, 2**k, d_out]`` effective (already quantised)
     tables, ``keep [B, G, tph]`` the table-dropout factor (0 or ``1/(1-p)``) or None, ``tau`` the step threshold,
     ``shift = (levels, exp_max)`` or None, ``frac`` the table-level cut. Returns ``[B, G, d_out]``. One
     ``embedding_bag`` of ``k`` rows per table (two when pruned: the pruned read gives the value, the unpruned read
-    the gradient)."""
+    the gradient). ``counts`` (optional, ``[G * tph * 2**k]``): +1 per (sample, step) whose row gets a non-zero
+    gradient weight (the visit counts of LadderBase.track_visits)."""
     B, G, tph, k = u.shape
     K, d_out = W.shape[2], W.shape[3]
     cells, w = ladder_steps(u)
@@ -211,6 +212,10 @@ def ladder_read(u: torch.Tensor, W: torch.Tensor, *, keep: Optional[torch.Tensor
     idx = (cells + base).to(index_dtype).reshape(B * G, tph * k)
     W2 = W.reshape(-1, d_out)
     y = F.embedding_bag(idx, W2, per_sample_weights=wr.reshape(B * G, tph * k).to(W.dtype), mode="sum")
+    if counts is not None:
+        with torch.no_grad():
+            hit = (wr.detach() != 0).reshape(-1)
+            counts.add_(torch.bincount((cells + base).reshape(-1)[hit], minlength=counts.numel()).to(counts.dtype))
     if tau > 0 or frac > 0:
         wp = prune_steps(w.detach(), tau, frac)
         if shift is not None:

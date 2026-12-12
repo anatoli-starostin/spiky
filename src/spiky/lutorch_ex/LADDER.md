@@ -107,6 +107,16 @@ tmuon = TableMuon.for_cartridges([cart], lr=7e-4)          # tables only; affine
 others = torch.optim.AdamW([p for n, p in ffn.named_parameters() if not n.endswith("cartridge.weights")], lr=3e-4)
 ```
 
+Row (visit) normalisation, `TableMuon(..., visitnorm=...)`: a row's gradient is a sum over the step's reads of that
+cell, so hot cells dominate the orthogonalised update. Before the momentum each row is rescaled: `"count1"`
+`G_c / max(n_c, 1)`, `"count05"` `G_c / sqrt(max(n_c, 1))`, or `"rowrms"` `G_c / sqrt(EMA_0.95(mean G_c^2) + eps)`
+(bias-corrected, no counts); None (default) is the plain recipe, bit for bit. `n_c` comes from the cartridge's visit
+counts: `cart.track_visits = True` (set by `for_cartridges` for the count variants) makes every training read add, per
+cell, the (sample, step) terms whose row gets a non-zero gradient weight -- the fused class in its backward kernel (one
+int32 atomic per gradient row term: +4% backward time at the champion shape, H100), the reference class with a
+`bincount` of its forward cells -- accumulated over micro-batches until `take_visit_counts()` returns `[G, tph, K]` and
+resets them. Unvisited rows are divided by 1 (a regulariser's gradient, e.g. the cell TV, stays unscaled).
+
 Cached derived state: `FusedLadderLUT` keeps, for no-grad forwards with the affine or quantisation on, the effective
 table (affine folded; quantised: its int8 copy and scales). The cache key holds the optimizer-step epoch
 (`optimizer_steps()`, bumped by a global `torch.optim` step post-hook on EVERY optimizer step, fused / foreach AdamW,
@@ -211,7 +221,10 @@ against the CPU definition, B = 1 / 64 / 4096, the integer shift path, export / 
 and `tests/test_ladder_muon.py` (the matrix view round trip and the gradient layout, reference and fused, float32 and
 bfloat16, plain and int8; the inference cache after fused / foreach / for-loop AdamW, SGD, TableMuon, a custom
 optimizer writing through `.data`, manual in-place writes and `load_state_dict`; the deployment export after an update;
-TableMuon against a per-table Newton-Schulz loop, zero rows, orthogonality, a bfloat16 training run).
+TableMuon against a per-table Newton-Schulz loop, zero rows, orthogonality, a bfloat16 training run) and
+`tests/test_ladder_muon_visitnorm.py` (visit counts, reference and fused, every option and launch variant, against a
+naive count from the ladder steps, accumulation / reset; the row-normalised update against a hand-written reference for
+each variant; zero rows; `visitnorm=None` bit-identical to the TableMuon of f4acf35e).
 
 ```bash
 PYTHONPATH=src python -m pytest src/spiky/lutorch_ex/tests/test_ladder_reference.py \

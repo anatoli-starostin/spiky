@@ -22,6 +22,14 @@ routing, table dropout) the ladder's options (the maths is in :mod:`._ladder_mat
 
 All of them are the identity when off: the default is the plain ladder.
 
+Visit counts (for :class:`~spiky.lutorch_ex.optim.TableMuon`'s row normalisation): with ``track_visits = True`` (a
+plain attribute, off by default) every training read that carries gradient (a forward with grad enabled and a table
+that requires grad) adds, per table cell, the number of (sample, step) terms whose row gets a non-zero gradient
+weight -- the ``n_c`` of ``dL/dW[c] = sum over the reads of c``. The fused class counts inside its backward kernel
+(one integer atomic per gradient row term), the reference class from its forward cells (``bincount``). The counts
+accumulate over calls (micro-batches) in an int32 buffer ``[G * tph * K]`` until :meth:`LadderBase.take_visit_counts`
+returns them as ``[G, tph, K]`` and resets them.
+
 Tables as matrices (for an external optimizer, e.g. :class:`~spiky.lutorch_ex.optim.TableMuon`):
 :meth:`LadderBase.table_matrix_view` returns the trained table parameter ``weights`` (the latent weights when
 ``table_quant`` is set, in the table's own dtype; the plain table otherwise) with its per-table matrix view
@@ -152,6 +160,8 @@ class LadderBase(ManifestoLUT):
             self.aff_mult = nn.Parameter(torch.zeros(G, tph, spec.d_out))
             self.aff_bias = nn.Parameter(torch.zeros(G, tph, spec.d_out))
         self._param_gen = 0
+        self.track_visits = False
+        self._visit_counts = None
         self._refresh_coords()
 
     # -- coordinates -------------------------------------------------------------------------------------------------
@@ -177,6 +187,28 @@ class LadderBase(ManifestoLUT):
         """The table parameter and its per-table matrix view ``[G * tph, K, d_out]``; see :class:`TableMatrixView`."""
         G, tph, K, d_out = self.weights.shape
         return TableMatrixView(self.weights, (G * tph, K, d_out), (K * d_out, d_out, 1), (0,))
+
+    def _visit_buffer(self) -> Optional[torch.Tensor]:
+        """The int32 visit-count buffer ``[G * tph * K]`` the next training read adds to, or None (not tracking, or
+        a read without gradient to the table)."""
+        if not (self.track_visits and torch.is_grad_enabled() and self.weights.requires_grad):
+            return None
+        n = self.weights.shape[0] * self.weights.shape[1] * self.weights.shape[2]
+        c = self._visit_counts
+        if c is None or c.numel() != n or c.device != self.weights.device:
+            c = self._visit_counts = torch.zeros(n, dtype=torch.int32, device=self.weights.device)
+        return c
+
+    def take_visit_counts(self) -> torch.Tensor:
+        """The visit counts accumulated since the last call, ``[G, tph, K]`` int32 (zeros if nothing was read), and
+        reset them (see the module docstring)."""
+        G, tph, K = self.weights.shape[:3]
+        c = self._visit_counts
+        if c is None:
+            return torch.zeros(G, tph, K, dtype=torch.int32, device=self.weights.device)
+        out = c.view(G, tph, K).clone()
+        c.zero_()
+        return out
 
     def invalidate_caches(self) -> None:
         """Drop every cached state derived from the parameters (call after an in-place write to ``weights`` /

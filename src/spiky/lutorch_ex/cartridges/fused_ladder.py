@@ -62,7 +62,7 @@ class FusedLadderLUT(LadderBase):
         tau, frac = self._prune_args()
         cfg = dict(G=spec.n_groups, tph=spec.tph, nap=spec.nap, d_out=spec.d_out, bits=self.quant_bits or 0,
                    gran=self.quant_gran, shift=self.shift, tau=tau, frac=frac,
-                   keep_scale=1.0 / (1.0 - self.table_dropout_rate), knobs=self.knobs)
+                   keep_scale=1.0 / (1.0 - self.table_dropout_rate), knobs=self.knobs, counts=self._visit_buffer())
         aff = self.aff_mult.float().contiguous() if self.table_affine else None
         bias = self.bias_sum(torch.float32).contiguous() if self.table_affine else None
         if not torch.is_grad_enabled() and (self.table_affine or self.table_quant):

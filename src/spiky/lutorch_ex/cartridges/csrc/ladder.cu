@@ -414,6 +414,7 @@ struct BP {
     int nchunk, chunk_rows;
     int direct;                    // 1: one chunk and a shared-memory gradient: write gW / ga directly
     int fold;                      // 1: R is the latent table; its rows are multiplied by aff on the fly (= W a)
+    int* cnt;                      // [G*tph*K] int32 visit counts (+1 per row that receives a gradient term) or null
 };
 
 template <typename ZT, typename RT, typename LT, int VEC, int CPL, bool SMEM>
@@ -484,6 +485,7 @@ __global__ void __launch_bounds__(512) bwd_kernel(LP p, BP q) {
                 const float wqs = __shfl_sync(FULL, wq, st, TW);
                 float pp = 0.f;
                 if ((posm >> st) & 1u) {
+                    if (q.cnt && lane == 0 && wqs != 0.f) atomicAdd(q.cnt + ((size_t)gt << nap) + cs, 1);
                     const RT* row = Wt + (unsigned)(cs * d_out);
                     float* grow = gEt + (unsigned)(cs * d_out);
 #pragma unroll
@@ -957,12 +959,14 @@ torch::Tensor ladder_deploy_fwd(torch::Tensor z, torch::Tensor fa, c10::optional
 // Training backward. R = the table the forward read (the latent table, float32 / bfloat16, or the float32 effective
 // table), Wlat = the latent table (dtype of gW), aff = the affine multiplier. mode: 0 auto (= 3), 2 shared-memory
 // gradient (float atomics), 3 global vector reductions. Returns {gz [B, D] float32, gW (latent dtype), ga [G*tph, d_out]
-// (or undefined)}.
+// (or undefined)}. counts (optional, int32 [G*tph*K]): +1 for every (sample, step) whose row receives a non-zero gradient
+// weight (the visit counts of TableMuon's row normalisation; accumulates over calls).
 std::vector<torch::Tensor> ladder_bwd(torch::Tensor go, torch::Tensor z, torch::Tensor fa, c10::optional<torch::Tensor> fb,
                                       torch::Tensor R, torch::Tensor Wlat, c10::optional<torch::Tensor> aff, bool fold,
                                       c10::optional<torch::Tensor> keep, double keep_scale, int64_t shift_levels,
                                       int64_t shift_exp_max, int64_t G, int64_t tph, int64_t nap, int64_t teams,
-                                      int64_t nchunk, int64_t smem_limit, int64_t mode) {
+                                      int64_t nchunk, int64_t smem_limit, int64_t mode,
+                                      c10::optional<torch::Tensor> counts) {
     const c10::cuda::CUDAGuard guard(z.device());
     LP p = make_lp(z, fa, fb, nap, G, tph);
     TORCH_CHECK(go.scalar_type() == torch::kFloat32 && go.is_contiguous(), "go float32 contiguous");
@@ -997,6 +1001,11 @@ std::vector<torch::Tensor> ladder_bwd(torch::Tensor go, torch::Tensor z, torch::
     q.gE = q.direct ? nullptr : gE.data_ptr<float>();
     q.aff = aff.has_value() ? aff->data_ptr<float>() : nullptr;
     q.ga = aff.has_value() ? ga.data_ptr<float>() : nullptr;
+    if (counts.has_value()) {
+        TORCH_CHECK(counts->scalar_type() == torch::kInt32 && counts->is_contiguous() && counts->numel() == R.size(0),
+                    "counts: int32 contiguous [G*tph*K]");
+        q.cnt = counts->data_ptr<int32_t>();
+    }
     auto s = at::cuda::getCurrentCUDAStream();
     const int grid = (int)(G * tph) * q.nchunk, threads = (int)teams * TW;
     const bool zb = z.scalar_type() == torch::kBFloat16, rb = R.scalar_type() == torch::kBFloat16;

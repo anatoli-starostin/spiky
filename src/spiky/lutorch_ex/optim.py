@@ -19,6 +19,23 @@ transposed ``[d_out, K]`` matrix from the left), so a cell whose row of ``u`` is
 ladder) to exactly zero before the momentum. Rows that received no gradient this step keep moving while their
 momentum is non-zero.
 
+Row (visit) normalisation, ``visitnorm`` (default None: off, the plain recipe above, bit for bit): the gradient
+row of cell ``c`` is a SUM over the reads of ``c`` in the step, so the hot cells dominate the orthogonalised update.
+Before the momentum (after ``zero_cell0``), every row is rescaled:
+
+* ``"count1"``: ``G_c / max(n_c, 1)`` (the mean gradient per visit);
+* ``"count05"``: ``G_c / sqrt(max(n_c, 1))``;
+* ``"rowrms"``: ``G_c / sqrt(v_c / (1 - beta^t) + eps)``, ``v_c = EMA_beta(mean_j G_cj^2)`` (Adafactor-like per-row
+  second moment, ``rowrms_beta`` 0.95, ``rowrms_eps`` 1e-30; no counts).
+
+``n_c`` = the number of (sample, step) terms of the step whose gradient reaches row ``c`` (all micro-batches), read
+from the cartridge's visit counts (:meth:`LadderBase.take_visit_counts
+<spiky.lutorch_ex.cartridges.ladder_base.LadderBase.take_visit_counts>`): :meth:`TableMuon.for_cartridges` switches
+the cartridges' ``track_visits`` on and maps each table to its cartridge (or :meth:`TableMuon.set_visit_source`). A
+row with ``n_c = 0`` is divided by 1: it keeps whatever gradient it has (none from the reads; a regulariser's, e.g.
+the cell TV, unscaled). A zero row stays zero in every variant. NS is invariant to the overall scale of a table, not
+to the row reweighting.
+
 The table's dtype may be float32 or bfloat16 (the update is rounded once to it). The tensor is updated in place, the
 cartridges' inference caches are invalidated by the optimizer-step epoch (``torch.optim`` step hook), as for any
 other optimizer. :meth:`TableMuon._record` is a no-op hook called per parameter with ``(p, g, u, o, update)`` for
@@ -59,12 +76,20 @@ def _matrix_shape(p: torch.Tensor):
 class TableMuon(torch.optim.Optimizer):
     """Muon per table; see the module docstring. Args: ``params`` (table tensors ``[..., K, d_out]``, contiguous),
     ``lr``, ``momentum``, ``nesterov``, ``ns_steps``, ``scale`` (None = ``max(1, K / d_out) ** 0.5``),
-    ``zero_cell0``."""
+    ``zero_cell0``, ``visitnorm`` (None, ``"count1"``, ``"count05"``, ``"rowrms"``), ``rowrms_beta``,
+    ``rowrms_eps``."""
+
+    VISITNORMS = (None, "count1", "count05", "rowrms")
 
     def __init__(self, params, lr: float = 0.002, momentum: float = 0.95, nesterov: bool = True, ns_steps: int = 5,
-                 scale=None, zero_cell0: bool = True):
+                 scale=None, zero_cell0: bool = True, visitnorm=None, rowrms_beta: float = 0.95,
+                 rowrms_eps: float = 1e-30):
+        if visitnorm not in self.VISITNORMS:
+            raise ValueError(f"TableMuon: visitnorm must be one of {self.VISITNORMS}, got {visitnorm!r}")
         super().__init__(params, dict(lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps, scale=scale,
-                                      zero_cell0=zero_cell0))
+                                      zero_cell0=zero_cell0, visitnorm=visitnorm, rowrms_beta=rowrms_beta,
+                                      rowrms_eps=rowrms_eps))
+        self._visit_src = {}
         for g in self.param_groups:
             for p in g["params"]:
                 if p.ndim < 3:
@@ -75,7 +100,40 @@ class TableMuon(torch.optim.Optimizer):
     @classmethod
     def for_cartridges(cls, cartridges, **kw) -> "TableMuon":
         """A TableMuon over the table parameters of the given ladder cartridges (``table_matrix_view().param``)."""
-        return cls([c.table_matrix_view().param for c in cartridges], **kw)
+        cartridges = list(cartridges)
+        opt = cls([c.table_matrix_view().param for c in cartridges], **kw)
+        if kw.get("visitnorm") in ("count1", "count05"):
+            for c in cartridges:
+                opt.set_visit_source(c.table_matrix_view().param, c)
+        return opt
+
+    def set_visit_source(self, p: torch.Tensor, cartridge) -> None:
+        """Read the visit counts of table ``p`` from ``cartridge.take_visit_counts()`` (``[..., K]``, ``p``'s leading
+        shape) at every step; switches ``cartridge.track_visits`` on."""
+        cartridge.track_visits = True
+        self._visit_src[p] = cartridge
+
+    def _visit_scale(self, p, g, group):
+        """The per-row factor ``[..., K, 1]`` of the row normalisation (float32), or None when off."""
+        vn = group["visitnorm"]
+        if vn is None:
+            return None
+        if vn == "rowrms":
+            st = self.state[p]
+            if "row_sq" not in st:
+                st["row_sq"] = torch.zeros(g.shape[:-1], dtype=torch.float32, device=g.device)
+                st["row_sq_steps"] = 0
+            beta = group["rowrms_beta"]
+            st["row_sq_steps"] += 1
+            st["row_sq"].lerp_(g.float().square().mean(-1), 1 - beta)
+            v = st["row_sq"] / (1 - beta ** st["row_sq_steps"])
+            return (v + group["rowrms_eps"]).rsqrt().unsqueeze(-1)
+        src = self._visit_src.get(p)
+        if src is None:
+            raise RuntimeError(f"TableMuon(visitnorm={vn!r}): no visit source for table {tuple(p.shape)} "
+                               "(use for_cartridges or set_visit_source)")
+        n = src.take_visit_counts().reshape(g.shape[:-1]).clamp_min(1).float()
+        return (1.0 / n if vn == "count1" else n.rsqrt()).unsqueeze(-1)
 
     @staticmethod
     def shape_scale(p: torch.Tensor, scale=None) -> float:
@@ -100,6 +158,9 @@ class TableMuon(torch.optim.Optimizer):
                 if group["zero_cell0"]:
                     g = g.clone()
                     g[..., 0, :] = 0
+                rs = self._visit_scale(p, g, group)
+                if rs is not None:
+                    g = (g.float() * rs).to(g.dtype)
                 st = self.state[p]
                 if "momentum_buffer" not in st:
                     st["momentum_buffer"] = torch.zeros_like(g)

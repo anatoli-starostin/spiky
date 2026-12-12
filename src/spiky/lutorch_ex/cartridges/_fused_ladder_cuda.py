@@ -172,7 +172,7 @@ class FusedLadder(torch.autograd.Function):
         sl, se = cfg["shift"] or (0, 0)
         gz, gW, ga = EXT.get().ladder_bwd(go.float().contiguous(), z, fa, fb, R, weights.reshape(-1, d_out), aff,
                                           ctx.fold, keep, cfg["keep_scale"], sl, se, G, tph, nap, cfg["knobs"].bwd_teams,
-                                          chunks, smem, cfg["knobs"].bwd_mode)
+                                          chunks, smem, cfg["knobs"].bwd_mode, cfg.get("counts"))
         g_bias = go.sum(0) if ctx.has_bias else None
         return (gz.to(z.dtype), gW.view_as(weights), ga.view(G, tph, d_out) if aff is not None else None, g_bias,
                 None, None, None, None)
