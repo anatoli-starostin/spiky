@@ -1,0 +1,21 @@
+target reads 2.997, matched tau 0.1526
+B=     1 plain        train-fwd     nan ms  deploy-fwd  0.0184 ms  reads/table 4.57
+B=     1 tau-matched  train-fwd     nan ms  deploy-fwd  0.0184 ms  reads/table 2.68
+B=     1 frac0.4      train-fwd     nan ms  deploy-fwd  0.0169 ms  reads/table 2.77
+   frac vs matched tau: train-fwd +nan%  deploy -8.0%
+B=    64 plain        train-fwd     nan ms  deploy-fwd  0.0128 ms  reads/table 4.86
+B=    64 tau-matched  train-fwd     nan ms  deploy-fwd  0.0128 ms  reads/table 3.00
+B=    64 frac0.4      train-fwd     nan ms  deploy-fwd  0.0130 ms  reads/table 2.99
+   frac vs matched tau: train-fwd +nan%  deploy +1.5%
+B=  4096 plain        train-fwd  0.6355 ms  deploy-fwd  0.3883 ms  reads/table 4.87
+B=  4096 tau-matched  train-fwd  0.5480 ms  deploy-fwd  0.2987 ms  reads/table 3.00
+B=  4096 frac0.4      train-fwd  0.5717 ms  deploy-fwd  0.3230 ms  reads/table 3.00
+   frac vs matched tau: train-fwd +4.3%  deploy +8.1%
+B= 16384 plain        train-fwd  1.7557 ms  deploy-fwd  1.5079 ms  reads/table 4.87
+B= 16384 tau-matched  train-fwd  1.4058 ms  deploy-fwd  1.1563 ms  reads/table 3.00
+B= 16384 frac0.4      train-fwd  1.5001 ms  deploy-fwd  1.2516 ms  reads/table 3.00
+   frac vs matched tau: train-fwd +6.7%  deploy +8.2%
+B= 24576 plain        train-fwd  2.5057 ms  deploy-fwd  2.2598 ms  reads/table 4.87
+B= 24576 tau-matched  train-fwd  1.9823 ms  deploy-fwd  1.7338 ms  reads/table 3.00
+B= 24576 frac0.4      train-fwd  2.1256 ms  deploy-fwd  1.8789 ms  reads/table 3.00
+   frac vs matched tau: train-fwd +7.2%  deploy +8.4%

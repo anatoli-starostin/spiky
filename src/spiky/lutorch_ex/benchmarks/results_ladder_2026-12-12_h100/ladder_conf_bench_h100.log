@@ -1,0 +1,115 @@
+GPU: NVIDIA H100 80GB HBM3 (sm_90, 132 SMs, L2 50 MiB, peak DRAM 3352 GB/s); torch 2.9.1+cu130, CUDA 13.0; commit 4504cf19
+training (train mode, forward + backward):
+  train research   champion (affine, drop 0.2)        B= 16384  fwd   3.491  bwd  10.062  step  13.554 ms  peak    568 MiB  reads     -/    -      - logical GB/s  table      - MiB
+  train fused      plain                              B= 16384  fwd   1.408  bwd   5.002  step   6.410 ms  peak    240 MiB  reads  5.00/ 5.00   5719 logical GB/s  table   96.0 MiB
+  train fused      champion (affine, drop 0.2)        B= 16384  fwd   1.413  bwd   4.923  step   6.336 ms  peak    248 MiB  reads  5.00/ 5.00   4558 logical GB/s  table   96.0 MiB
+  train fused      champion + int8                    B= 16384  fwd   1.616  bwd   4.912  step   6.528 ms  peak    344 MiB  reads  5.00/ 5.00    996 logical GB/s  table   96.0 MiB
+  train fused      champion + int4                    B= 16384  fwd   1.607  bwd   4.920  step   6.528 ms  peak    344 MiB  reads  5.00/ 5.00   1002 logical GB/s  table   96.0 MiB
+  train fused      champion + int4 row scales         B= 16384  fwd   1.555  bwd   4.923  step   6.478 ms  peak    344 MiB  reads  5.00/ 5.00   1035 logical GB/s  table   96.0 MiB
+  train fused      champion + shift 8 levels          B= 16384  fwd   1.418  bwd   5.104  step   6.522 ms  peak    248 MiB  reads  4.87/ 5.00   4425 logical GB/s  table   96.0 MiB
+  train fused      champion + tau 0.33                B= 16384  fwd   0.853  bwd   4.926  step   5.779 ms  peak    248 MiB  reads  1.67/ 5.00   2522 logical GB/s  table   96.0 MiB
+  train fused      champion + int8 + shift + tau      B= 16384  fwd   1.092  bwd   5.097  step   6.189 ms  peak    344 MiB  reads  1.67/ 5.00    492 logical GB/s  table   96.0 MiB
+  train fused      champion, bf16 latent + int8       B= 16384  fwd   1.584  bwd   4.845  step   6.429 ms  peak    296 MiB  reads  5.00/ 5.00   1017 logical GB/s  table   48.0 MiB
+  train fused      champion, bf16 input               B= 16384  fwd   1.393  bwd   4.863  step   6.255 ms  peak    260 MiB  reads  5.00/ 5.00   4625 logical GB/s  table   96.0 MiB
+  train conf       conf n=2 (single nap10 global)     B= 16384  fwd   1.198  bwd   2.636  step   3.834 ms  peak    504 MiB  reads  2.00/    -   2688 logical GB/s  table   96.0 MiB
+  train conf       conf n=1 (single nap10 global)     B= 16384  fwd   0.808  bwd   1.851  step   2.659 ms  peak    504 MiB  reads  1.00/    -   1994 logical GB/s  table   96.0 MiB
+  train conf       conf n=2, bf16 latent              B= 16384  fwd   0.906  bwd   2.483  step   3.388 ms  peak    552 MiB  reads  2.00/    -   1778 logical GB/s  table   48.0 MiB
+  train conf       conf n=2, head probes              B= 16384  fwd   0.920  bwd   2.368  step   3.287 ms  peak    144 MiB  reads  2.00/    -   3503 logical GB/s  table   96.0 MiB
+  train conf       conf n=2 (pairs nap8 global)       B= 16384  fwd   0.735  bwd   2.534  step   3.269 ms  peak    432 MiB  reads  2.00/    -   4385 logical GB/s  table   24.0 MiB
+  train conf-quant conf p2_int8 STE n=2 (pairs nap8)  B= 16384  fwd   1.003  bwd   2.126  step   3.129 ms  peak    464 MiB  reads  2.00/    -   3213 logical GB/s  table   24.0 MiB
+  train conf-quant conf p2_int8 STE n=1 (pairs nap8)  B= 16384  fwd   0.841  bwd   1.492  step   2.333 ms  peak    464 MiB  reads  1.00/    -   1916 logical GB/s  table   24.0 MiB
+  train research   champion (affine, drop 0.2)        B= 24576  fwd   5.176  bwd  14.760  step  19.936 ms  peak    756 MiB  reads     -/    -      - logical GB/s  table      - MiB
+  train fused      plain                              B= 24576  fwd   2.078  bwd   7.300  step   9.378 ms  peak    264 MiB  reads  5.00/ 5.00   5809 logical GB/s  table   96.0 MiB
+  train fused      champion (affine, drop 0.2)        B= 24576  fwd   2.086  bwd   7.277  step   9.363 ms  peak    276 MiB  reads  5.00/ 5.00   4628 logical GB/s  table   96.0 MiB
+  train fused      champion + int8                    B= 24576  fwd   2.277  bwd   7.193  step   9.470 ms  peak    372 MiB  reads  5.00/ 5.00   1060 logical GB/s  table   96.0 MiB
+  train fused      champion + int4                    B= 24576  fwd   2.275  bwd   7.184  step   9.459 ms  peak    372 MiB  reads  5.00/ 5.00   1061 logical GB/s  table   96.0 MiB
+  train fused      champion + int4 row scales         B= 24576  fwd   2.201  bwd   7.182  step   9.383 ms  peak    372 MiB  reads  5.00/ 5.00   1097 logical GB/s  table   96.0 MiB
+  train fused      champion + shift 8 levels          B= 24576  fwd   2.106  bwd   7.445  step   9.552 ms  peak    276 MiB  reads  4.87/ 5.00   4465 logical GB/s  table   96.0 MiB
+  train fused      champion + tau 0.33                B= 24576  fwd   1.258  bwd   7.260  step   8.519 ms  peak    276 MiB  reads  1.67/ 5.00   2561 logical GB/s  table   96.0 MiB
+  train fused      champion + int8 + shift + tau      B= 24576  fwd   1.501  bwd   7.426  step   8.927 ms  peak    372 MiB  reads  1.67/ 5.00    537 logical GB/s  table   96.0 MiB
+  train fused      champion, bf16 latent + int8       B= 24576  fwd   2.249  bwd   7.101  step   9.350 ms  peak    324 MiB  reads  5.00/ 5.00   1073 logical GB/s  table   48.0 MiB
+  train fused      champion, bf16 input               B= 24576  fwd   2.068  bwd   7.077  step   9.145 ms  peak    294 MiB  reads  5.00/ 5.00   4669 logical GB/s  table   96.0 MiB
+  train conf       conf n=2 (single nap10 global)     B= 24576  fwd   1.785  bwd   3.771  step   5.556 ms  peak    709 MiB  reads  2.00/    -   2706 logical GB/s  table   96.0 MiB
+  train conf       conf n=1 (single nap10 global)     B= 24576  fwd   1.193  bwd   2.633  step   3.825 ms  peak    709 MiB  reads  1.00/    -   2026 logical GB/s  table   96.0 MiB
+  train conf       conf n=2, bf16 latent              B= 24576  fwd   1.341  bwd   3.559  step   4.900 ms  peak    757 MiB  reads  2.00/    -   1801 logical GB/s  table   48.0 MiB
+  train conf       conf n=2, head probes              B= 24576  fwd   1.386  bwd   3.385  step   4.771 ms  peak    169 MiB  reads  2.00/    -   3486 logical GB/s  table   96.0 MiB
+  train conf       conf n=2 (pairs nap8 global)       B= 24576  fwd   1.088  bwd   3.706  step   4.793 ms  peak    637 MiB  reads  2.00/    -   4443 logical GB/s  table   24.0 MiB
+  train conf-quant conf p2_int8 STE n=2 (pairs nap8)  B= 24576  fwd   1.464  bwd   3.094  step   4.557 ms  peak    685 MiB  reads  2.00/    -   3301 logical GB/s  table   24.0 MiB
+  train conf-quant conf p2_int8 STE n=1 (pairs nap8)  B= 24576  fwd   1.225  bwd   2.160  step   3.385 ms  peak    685 MiB  reads  1.00/    -   1972 logical GB/s  table   24.0 MiB
+inference (eval, no grad):
+  infer research   fp32 table (affine)                B=     1  fwd   0.175  bwd       -  step       - ms  peak      - MiB  reads     -/    -      - logical GB/s  table      - MiB
+  infer fused      fp32 table (affine)                B=     1  fwd   0.042  bwd       -  step       - ms  peak      - MiB  reads  5.01/ 5.01     12 logical GB/s  table   96.0 MiB
+  infer deployed   int8                               B=     1  fwd   0.019  bwd       -  step       - ms  peak      - MiB  reads  5.01/ 5.01      6 logical GB/s  table   24.1 MiB
+  infer deployed   int4                               B=     1  fwd   0.018  bwd       -  step       - ms  peak      - MiB  reads  5.01/ 5.01      3 logical GB/s  table   12.1 MiB
+  infer deployed   int8 + shift 8                     B=     1  fwd   0.018  bwd       -  step       - ms  peak      - MiB  reads  4.80/ 5.01      7 logical GB/s  table   24.1 MiB
+  infer deployed   int8 + tau 0.33                    B=     1  fwd   0.019  bwd       -  step       - ms  peak      - MiB  reads  1.61/ 5.01      2 logical GB/s  table   24.1 MiB
+  infer deployed   int4 + shift 8 + tau 0.33          B=     1  fwd   0.019  bwd       -  step       - ms  peak      - MiB  reads  1.61/ 5.01      1 logical GB/s  table   12.1 MiB
+  infer conf       conf fp32 n=2 (single nap10)       B=     1  fwd   0.035  bwd       -  step       - ms  peak      - MiB  reads  2.00/    -      6 logical GB/s  table   96.0 MiB
+  infer conf       conf fp32 n=1 (single nap10)       B=     1  fwd   0.033  bwd       -  step       - ms  peak      - MiB  reads  1.00/    -      3 logical GB/s  table   96.0 MiB
+  infer conf       conf fp32 n=2 (pairs nap8)         B=     1  fwd   0.037  bwd       -  step       - ms  peak      - MiB  reads  2.00/    -      5 logical GB/s  table   24.0 MiB
+  infer conf-depl  conf p2 int8 n=2 (pairs nap8)      B=     1  fwd   0.027  bwd       -  step       - ms  peak      - MiB  reads  2.00/    -      2 logical GB/s  table    6.1 MiB
+  infer conf-depl  conf p2 int8 n=1 (pairs nap8)      B=     1  fwd   0.044  bwd       -  step       - ms  peak      - MiB  reads  1.00/    -      1 logical GB/s  table    6.1 MiB
+  infer research   fp32 table (affine)                B=    64  fwd   0.229  bwd       -  step       - ms  peak      - MiB  reads     -/    -      - logical GB/s  table      - MiB
+  infer fused      fp32 table (affine)                B=    64  fwd   0.036  bwd       -  step       - ms  peak      - MiB  reads  4.99/ 4.99    864 logical GB/s  table   96.0 MiB
+  infer deployed   int8                               B=    64  fwd   0.014  bwd       -  step       - ms  peak      - MiB  reads  4.99/ 4.99    573 logical GB/s  table   24.1 MiB
+  infer deployed   int4                               B=    64  fwd   0.023  bwd       -  step       - ms  peak      - MiB  reads  4.99/ 4.99    171 logical GB/s  table   12.1 MiB
+  infer deployed   int8 + shift 8                     B=    64  fwd   0.015  bwd       -  step       - ms  peak      - MiB  reads  4.86/ 4.99    524 logical GB/s  table   24.1 MiB
+  infer deployed   int8 + tau 0.33                    B=    64  fwd   0.014  bwd       -  step       - ms  peak      - MiB  reads  1.65/ 4.99    181 logical GB/s  table   24.1 MiB
+  infer deployed   int4 + shift 8 + tau 0.33          B=    64  fwd   0.015  bwd       -  step       - ms  peak      - MiB  reads  1.65/ 4.99     86 logical GB/s  table   12.1 MiB
+  infer conf       conf fp32 n=2 (single nap10)       B=    64  fwd   0.036  bwd       -  step       - ms  peak      - MiB  reads  2.00/    -    346 logical GB/s  table   96.0 MiB
+  infer conf       conf fp32 n=1 (single nap10)       B=    64  fwd   0.037  bwd       -  step       - ms  peak      - MiB  reads  1.00/    -    170 logical GB/s  table   96.0 MiB
+  infer conf       conf fp32 n=2 (pairs nap8)         B=    64  fwd   0.039  bwd       -  step       - ms  peak      - MiB  reads  2.00/    -    326 logical GB/s  table   24.0 MiB
+  infer conf-depl  conf p2 int8 n=2 (pairs nap8)      B=    64  fwd   0.032  bwd       -  step       - ms  peak      - MiB  reads  2.00/    -    100 logical GB/s  table    6.1 MiB
+  infer conf-depl  conf p2 int8 n=1 (pairs nap8)      B=    64  fwd   0.027  bwd       -  step       - ms  peak      - MiB  reads  1.00/    -     57 logical GB/s  table    6.1 MiB
+  infer research   fp32 table (affine)                B=  4096  fwd   1.075  bwd       -  step       - ms  peak      - MiB  reads     -/    -      - logical GB/s  table      - MiB
+  infer fused      fp32 table (affine)                B=  4096  fwd   0.388  bwd       -  step       - ms  peak      - MiB  reads  5.00/ 5.00   5185 logical GB/s  table   96.0 MiB
+  infer deployed   int8                               B=  4096  fwd   0.385  bwd       -  step       - ms  peak      - MiB  reads  5.00/ 5.00   1307 logical GB/s  table   24.1 MiB
+  infer deployed   int4                               B=  4096  fwd   0.391  bwd       -  step       - ms  peak      - MiB  reads  5.00/ 5.00    644 logical GB/s  table   12.1 MiB
+  infer deployed   int8 + shift 8                     B=  4096  fwd   0.388  bwd       -  step       - ms  peak      - MiB  reads  4.87/ 5.00   1266 logical GB/s  table   24.1 MiB
+  infer deployed   int8 + tau 0.33                    B=  4096  fwd   0.220  bwd       -  step       - ms  peak      - MiB  reads  1.67/ 5.00    765 logical GB/s  table   24.1 MiB
+  infer deployed   int4 + shift 8 + tau 0.33          B=  4096  fwd   0.223  bwd       -  step       - ms  peak      - MiB  reads  1.67/ 5.00    377 logical GB/s  table   12.1 MiB
+  infer conf       conf fp32 n=2 (single nap10)       B=  4096  fwd   0.337  bwd       -  step       - ms  peak      - MiB  reads  2.00/    -   2391 logical GB/s  table   96.0 MiB
+  infer conf       conf fp32 n=1 (single nap10)       B=  4096  fwd   0.223  bwd       -  step       - ms  peak      - MiB  reads  1.00/    -   1809 logical GB/s  table   96.0 MiB
+  infer conf       conf fp32 n=2 (pairs nap8)         B=  4096  fwd   0.220  bwd       -  step       - ms  peak      - MiB  reads  2.00/    -   3661 logical GB/s  table   24.0 MiB
+  infer conf-depl  conf p2 int8 n=2 (pairs nap8)      B=  4096  fwd   0.191  bwd       -  step       - ms  peak      - MiB  reads  2.00/    -   1056 logical GB/s  table    6.1 MiB
+  infer conf-depl  conf p2 int8 n=1 (pairs nap8)      B=  4096  fwd   0.160  bwd       -  step       - ms  peak      - MiB  reads  1.00/    -    630 logical GB/s  table    6.1 MiB
+
+side by side, training (fwd / bwd / step ms, peak MiB):
+  B= 16384  plain                                1.408   5.002   6.410    240 MiB
+  B= 16384  champion (affine, drop 0.2)          1.413   4.923   6.336    248 MiB
+  B= 16384  champion + int8                      1.616   4.912   6.528    344 MiB
+  B= 16384  champion + int4                      1.607   4.920   6.528    344 MiB
+  B= 16384  champion + tau 0.33                  0.853   4.926   5.779    248 MiB
+  B= 16384  champion, bf16 latent + int8         1.584   4.845   6.429    296 MiB
+  B= 16384  conf n=2 (single nap10 global)       1.198   2.636   3.834    504 MiB
+  B= 16384  conf n=1 (single nap10 global)       0.808   1.851   2.659    504 MiB
+  B= 16384  conf n=2, bf16 latent                0.906   2.483   3.388    552 MiB
+  B= 16384  conf n=2, head probes                0.920   2.368   3.287    144 MiB
+  B= 16384  conf n=2 (pairs nap8 global)         0.735   2.534   3.269    432 MiB
+  B= 16384  conf p2_int8 STE n=2 (pairs nap8)    1.003   2.126   3.129    464 MiB
+  B= 16384  conf p2_int8 STE n=1 (pairs nap8)    0.841   1.492   2.333    464 MiB
+  B= 24576  plain                                2.078   7.300   9.378    264 MiB
+  B= 24576  champion (affine, drop 0.2)          2.086   7.277   9.363    276 MiB
+  B= 24576  champion + int8                      2.277   7.193   9.470    372 MiB
+  B= 24576  champion + int4                      2.275   7.184   9.459    372 MiB
+  B= 24576  champion + tau 0.33                  1.258   7.260   8.519    276 MiB
+  B= 24576  champion, bf16 latent + int8         2.249   7.101   9.350    324 MiB
+  B= 24576  conf n=2 (single nap10 global)       1.785   3.771   5.556    709 MiB
+  B= 24576  conf n=1 (single nap10 global)       1.193   2.633   3.825    709 MiB
+  B= 24576  conf n=2, bf16 latent                1.341   3.559   4.900    757 MiB
+  B= 24576  conf n=2, head probes                1.386   3.385   4.771    169 MiB
+  B= 24576  conf n=2 (pairs nap8 global)         1.088   3.706   4.793    637 MiB
+  B= 24576  conf p2_int8 STE n=2 (pairs nap8)    1.464   3.094   4.557    685 MiB
+  B= 24576  conf p2_int8 STE n=1 (pairs nap8)    1.225   2.160   3.385    685 MiB
+side by side, inference (ms per call):
+  option                         |      B=1 |     B=64 |   B=4096
+  fp32 table (affine)            |    0.042 |    0.036 |    0.388
+  int8                           |    0.019 |    0.014 |    0.385
+  int4                           |    0.018 |    0.023 |    0.391
+  int8 + tau 0.33                |    0.019 |    0.014 |    0.220
+  conf fp32 n=2 (single nap10)   |    0.035 |    0.036 |    0.337
+  conf fp32 n=1 (single nap10)   |    0.033 |    0.037 |    0.223
+  conf fp32 n=2 (pairs nap8)     |    0.037 |    0.039 |    0.220
+  conf p2 int8 n=2 (pairs nap8)  |    0.027 |    0.032 |    0.191
+  conf p2 int8 n=1 (pairs nap8)  |    0.044 |    0.027 |    0.160
+wrote src/spiky/lutorch_ex/benchmarks/results_ladder_2026-12-12_h100/ladder_conf_bench_h100.json and src/spiky/lutorch_ex/benchmarks/results_ladder_2026-12-12_h100/ladder_conf_bench_h100.csv

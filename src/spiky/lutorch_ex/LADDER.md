@@ -409,64 +409,107 @@ Where each wins, and why:
   12.1 MiB and int8 24.1 MiB; conf has only int8 and only up to nap 8 (6.1 MiB at pairs nap 8), so a nap 10 conf
   deploys only in float32 (96 MiB).
 
-### H100 (clean GPU), after the forward rewrite, ladder vs research vs confidence
+### H100 (clean GPU), ladder vs research vs confidence, `prune_frac`
 
-`bench_ladder.py --baseline-dir ... --out ladder_conf_bench_h100` (confidence part on) at 74e42b74 on an H100 80GB
-HBM3 (sm_90, 132 SMs, 50 MiB L2, 3.35 TB/s DRAM; torch 2.9.1+cu130), idle before the run (nvidia-smi: 0%, 0 MiB, no
-compute process; the benchmark printed no busy warning). Same setup as the RTX 5090 tables above; a second run agreed
-within 1%. Training, ms (fwd / bwd / step) and peak MiB, and the step time over the RTX 5090's:
+`bench_ladder.py --baseline-dir ... --out ladder_conf_bench_h100` (confidence part on) at 4504cf19 (forward rewrite +
+`prune_frac`) on an H100 80GB HBM3 (sm_90, 132 SMs, 50 MiB L2, 3.35 TB/s DRAM; torch 2.9.1+cu130), idle before every
+run (nvidia-smi: 0%, 0 MiB, no compute process; the benchmark printed no busy warning). Same setup as the RTX 5090
+tables above. Two full runs: every training row agreed within 1.2%, inference at B = 4,096 within 0.3%; at B = 1 / 64
+(10-40 us calls) single cells moved by up to 40% between runs, so the inference table gives the faster of the two.
+Training, ms (fwd / bwd / step) and peak MiB:
 
-| cartridge | B = 16,384 | peak | B = 24,576 | peak | step H100 / 5090 (16,384 / 24,576) |
-| --- | --- | --- | --- | --- | --- |
-| research (affine, dropout 0.2) | 3.50 / 10.07 / 13.57 | 568 | 5.19 / 14.76 / 19.95 | 756 | 1.60 / 1.63 |
-| ladder plain (no dropout) | 1.41 / 5.02 / 6.42 | 240 | 2.08 / 7.36 / 9.44 | 264 | 1.00 / 0.96 |
-| ladder champion (affine, dropout 0.2) | 2.36 / 4.97 / **7.33** | 248 | 3.49 / 7.35 / **10.85** | 276 | 1.27 / 1.26 |
-| ladder + int8 (STE) | 1.64 / 4.96 / 6.60 | 344 | 2.32 / 7.24 / 9.56 | 372 | 1.16 / 1.16 |
-| ladder + int4 (STE) | 1.64 / 4.96 / 6.60 | 344 | 2.32 / 7.24 / 9.56 | 372 | 1.16 / 1.16 |
-| ladder + tau 0.33 | 1.38 / 4.96 / 6.34 | 248 | 2.02 / 7.36 / 9.38 | 276 | 1.23 / 1.22 |
-| ladder bf16 latent + int8 | 1.62 / 4.88 / 6.49 | 296 | 2.30 / 7.16 / 9.45 | 324 | 1.18 / 1.15 |
-| **conf n=2** (single nap 10, global) | 1.20 / 2.64 / **3.84** | 504 | 1.79 / 3.78 / **5.57** | 709 | 1.15 / 1.15 |
-| conf n=1 (single nap 10, global) | 0.81 / 1.85 / 2.66 | 504 | 1.20 / 2.65 / 3.85 | 709 | 1.11 / 1.12 |
-| conf n=2, bf16 latent | 0.91 / 2.50 / 3.41 | 552 | 1.35 / 3.58 / 4.93 | 757 | 1.13 / 1.12 |
-| conf n=2, per-head probes (h_in = 8, d_in = 48) | 0.92 / 2.38 / 3.30 | 144 | 1.39 / 3.41 / 4.80 | 169 | 1.25 / 1.27 |
-| conf n=2, float32 (pairs nap 8, global) | 0.73 / 2.55 / 3.29 | 432 | 1.09 / 3.73 / 4.82 | 637 | 1.13 / 1.11 |
-| conf p2_int8 STE n=2 (pairs nap 8) | 1.00 / 2.13 / 3.13 | 464 | 1.48 / 3.11 / 4.58 | 685 | 0.93 / 0.92 |
-| conf p2_int8 STE n=1 (pairs nap 8) | 0.84 / 1.49 / 2.33 | 464 | 1.23 / 2.17 / 3.41 | 685 | 1.10 / 1.07 |
-
-The other ladder options at B = 16,384 (24,576): int4 row scales 1.56 / 4.96 / 6.52 (9.46), shift 8 levels
-2.38 / 5.14 / 7.52 (11.02), int8 + shift + tau 0.33 1.09 / 5.14 / 6.23 (8.97), bfloat16 input 2.33 / 4.90 / 7.23
-(10.57). Peak memory is the same as on the RTX 5090 (same allocations).
-
-Inference (eval, no grad), ms per call:
-
-| cartridge | B = 1 | B = 64 | B = 4,096 | H100 / 5090 at 4,096 |
+| cartridge | B = 16,384 | peak | B = 24,576 | peak |
 | --- | --- | --- | --- | --- |
-| research (float32) | 0.177 | 0.230 | 1.083 | 2.15 |
-| ladder fused, float32 table (affine) | 0.041 | 0.038 | 0.391 | 1.12 |
-| ladder deployed int8 | 0.018 | **0.014** | 0.399 | 1.85 |
-| ladder deployed int4 | 0.019 | **0.014** | 0.407 | 1.94 |
-| ladder deployed int8 + shift 8 | **0.017** | **0.014** | 0.402 | 1.84 |
-| ladder deployed int8 + tau 0.33 | 0.019 | **0.014** | 0.222 | 1.73 |
-| ladder deployed int4 + shift 8 + tau 0.33 | 0.019 | **0.014** | 0.228 | 1.70 |
-| conf fused float32, n=2 (single nap 10) | 0.035 | 0.034 | 0.338 | 1.28 |
-| conf fused float32, n=1 (single nap 10) | 0.037 | 0.036 | 0.224 | 1.18 |
-| conf fused float32, n=2 (pairs nap 8) | 0.037 | 0.038 | 0.221 | 1.35 |
-| conf deployed p2 int8, n=2 (pairs nap 8) | 0.027 | 0.032 | 0.192 | 1.55 |
-| conf deployed p2 int8, n=1 (pairs nap 8) | 0.026 | 0.026 | **0.161** | 1.68 |
+| research (affine, dropout 0.2) | 3.49 / 10.06 / 13.55 | 568 | 5.18 / 14.76 / 19.94 | 756 |
+| ladder plain (no dropout) | 1.41 / 5.00 / 6.41 | 240 | 2.08 / 7.30 / 9.38 | 264 |
+| ladder champion (affine, dropout 0.2) | 1.41 / 4.92 / **6.34** | 248 | 2.09 / 7.28 / **9.36** | 276 |
+| ladder + int8 (STE) | 1.62 / 4.91 / 6.53 | 344 | 2.28 / 7.19 / 9.47 | 372 |
+| ladder + int4 (STE) | 1.61 / 4.92 / 6.53 | 344 | 2.28 / 7.18 / 9.46 | 372 |
+| ladder + tau 0.33 | 0.85 / 4.93 / 5.78 | 248 | 1.26 / 7.26 / 8.52 | 276 |
+| ladder + prune_frac 0.4 (3.00 rows) | 1.17 / 4.94 / 6.11 | | 1.73 / 7.17 / 8.91 | |
+| ladder + tau 0.153 (same 3.00 rows) | 1.09 / 4.93 / 6.02 | | 1.62 / 7.17 / 8.79 | |
+| ladder bf16 latent + int8 | 1.58 / 4.85 / 6.43 | 296 | 2.25 / 7.10 / 9.35 | 324 |
+| **conf n=2** (single nap 10, global) | 1.20 / 2.64 / **3.83** | 504 | 1.79 / 3.77 / **5.56** | 709 |
+| conf n=1 (single nap 10, global) | 0.81 / 1.85 / 2.66 | 504 | 1.19 / 2.63 / 3.83 | 709 |
+| conf n=2, bf16 latent | 0.91 / 2.48 / 3.39 | 552 | 1.34 / 3.56 / 4.90 | 757 |
+| conf n=2, per-head probes (h_in = 8, d_in = 48) | 0.92 / 2.37 / 3.29 | 144 | 1.39 / 3.38 / 4.77 | 169 |
+| conf n=2, float32 (pairs nap 8, global) | 0.73 / 2.53 / 3.27 | 432 | 1.09 / 3.71 / 4.79 | 637 |
+| conf p2_int8 STE n=2 (pairs nap 8) | 1.00 / 2.13 / 3.13 | 464 | 1.46 / 3.09 / 4.56 | 685 |
+| conf p2_int8 STE n=1 (pairs nap 8) | 0.84 / 1.49 / 2.33 | 464 | 1.23 / 2.16 / 3.39 | 685 |
 
-Headline ratios H100 / RTX 5090: champion step 1.27 (16,384) and 1.26 (24,576), conf n=2 step 1.15 / 1.15, research
-step 1.60 / 1.63; inference at 4,096: ladder fused float32 1.12, deployed int8 1.85, conf p2 int8 n=1 1.68. The
-ladder still beats the research kernel by 1.85x per step (5090: 1.46x), and conf n=2 still steps 1.9x faster than the
-ladder champion (5090: 1.7x).
+(The two `prune_frac` / matched-`tau` rows come from `frac_sweep.py`, below; same helpers, their own input draw.) The
+other ladder options at B = 16,384 (24,576): int4 row scales 1.56 / 4.92 / 6.48 (9.38), shift 8 levels
+1.42 / 5.10 / 6.52 (9.55), int8 + shift + tau 0.33 1.09 / 5.10 / 6.19 (8.93), bfloat16 input 1.39 / 4.86 / 6.26
+(9.14). Peak memory is the same as on the RTX 5090 (same allocations).
 
-`tau` on the H100 (`prune_tau` 0 ... 1.5 at the champion options, B = 16,384, same input): a linear fit over the rows
-read gives a training forward of `0.78 ms + 0.32 ms x rows` in float32 (`0.75 + 0.18 x rows` reading the int8 copy)
-and a deployed int8 forward at B = 4,096 of `0.117 + 0.057 ms x rows`; `tau = 0.33` (1.67 rows) takes the float32
-forward from 2.35 to 1.37 ms. Per row the H100 forward costs about 1.9x the RTX 5090's (0.17 ms).
+Inference (eval, no grad), ms per call (faster of two runs):
 
-Nsight Compute on the H100 (B = 16,384, one champion training step; ncu runs the kernels at base clocks, so durations
-are 10-15% above the benchmark's; per-kernel times at full clocks from the PyTorch profiler: forward kernel 2.32 ms,
-backward 4.50, finalize 0.21, other 0.17 per step):
+| cartridge | B = 1 | B = 64 | B = 4,096 |
+| --- | --- | --- | --- |
+| research (float32) | 0.174 | 0.228 | 1.073 |
+| ladder fused, float32 table (affine) | 0.042 | 0.036 | 0.388 |
+| ladder deployed int8 | 0.019 | **0.014** | 0.384 |
+| ladder deployed int4 | **0.018** | **0.014** | 0.391 |
+| ladder deployed int8 + shift 8 | **0.018** | **0.014** | 0.387 |
+| ladder deployed int8 + tau 0.33 | 0.019 | **0.014** | 0.219 |
+| ladder deployed int4 + shift 8 + tau 0.33 | 0.019 | 0.015 | 0.223 |
+| conf fused float32, n=2 (single nap 10) | 0.035 | 0.036 | 0.337 |
+| conf fused float32, n=1 (single nap 10) | 0.033 | 0.036 | 0.222 |
+| conf fused float32, n=2 (pairs nap 8) | 0.037 | 0.037 | 0.219 |
+| conf deployed p2 int8, n=2 (pairs nap 8) | 0.027 | 0.032 | 0.191 |
+| conf deployed p2 int8, n=1 (pairs nap 8) | 0.028 | 0.027 | **0.159** |
+
+Against the previous clean-H100 run (74e42b74): the champion step went from 7.33 to **6.34 ms** (16,384) and 10.85
+to 9.36 (24,576), all of it in the forward (2.36 -> 1.41 ms; the backward is unchanged at 4.9 ms). The affine-folded
+forward instantiation (`FRead<float, 4, true>`, nap 10) now compiles to 64 registers (`cuobjdump
+--dump-resource-usage`; 76 before), so the sm_90 register cliff described below is gone and the affine fold is free:
+the champion forward costs what the plain one does. The shift-8 row gained the same 1.0 ms, bfloat16 input 0.97 ms,
+tau 0.33 0.56 ms. Every other row (research, int8/int4, bf16 latent, conf, inference) is within 1-4% of the old run.
+The ladder champion now steps 2.14x faster than the research kernel (was 1.85x); conf n=2 steps 1.66x faster than
+the ladder champion (was 1.9x).
+
+`tau` on the H100 (`tau_sweep.py`: `prune_tau` 0 ... 1.5 at the champion options, B = 16,384, same input; two runs,
+fits equal to 0.002 ms): a linear fit over the rows read gives a training forward of `0.55 ms + 0.18 ms x rows` in
+float32 (was `0.78 + 0.32 x rows`) and `0.77 + 0.17 x rows` reading the int8 copy (unchanged), and a deployed int8
+forward at B = 4,096 of `0.121 + 0.054 ms x rows` (unchanged); `tau = 0.33` (1.67 rows) takes the float32 forward
+from 1.41 to 0.85 ms and the step from 6.33 to 5.77 ms.
+
+**`prune_frac` on the H100** (`frac_sweep.py`: champion options, `prune_frac` p = 0.2 / 0.3 / 0.4 against a
+`prune_tau` bisected to the same rows read per (sample, table) on the benchmark input; training float32 and int8 STE at
+B = 16,384 / 24,576, deployed int8 (affine, no dropout) at B = 1 / 64 / 4,096 / 16,384; two runs, training cells
+within 0.3%, deploy cells at B >= 4,096 within 0.2%). Training, fwd / step ms at B = 16,384 (24,576 in brackets):
+
+| cut | rows read | float32 fwd / step | int8 fwd / step | frac vs matched tau, fwd (fp32 / int8) |
+| --- | --- | --- | --- | --- |
+| none | 5.01 | 1.41 / 6.33 (2.09 / 9.26) | 1.61 / 6.52 (2.28 / 9.50) | |
+| prune_frac 0.2 | 4.01 | 1.35 / 6.28 (2.00 / 9.18) | 1.57 / 6.48 (2.22 / 9.43) | +6.6% / +6.5% (+6.7% / +6.9%) |
+| tau 0.067 | 4.01 | 1.26 / 6.19 (1.88 / 9.06) | 1.47 / 6.39 (2.08 / 9.29) | |
+| prune_frac 0.3 | 3.38 | 1.24 / 6.17 (1.84 / 9.01) | 1.46 / 6.37 (2.05 / 9.28) | +7.4% / +6.7% (+7.2% / +7.1%) |
+| tau 0.117 | 3.38 | 1.16 / 6.08 (1.72 / 8.89) | 1.37 / 6.28 (1.92 / 9.12) | |
+| prune_frac 0.4 | 3.00 | 1.17 / 6.11 (1.73 / 8.91) | 1.39 / 6.30 (1.95 / 9.14) | +7.2% / +6.9% (+7.2% / +7.1%) |
+| tau 0.153 | 3.00 | 1.09 / 6.02 (1.62 / 8.79) | 1.30 / 6.21 (1.82 / 9.06) | |
+
+The backward does not change with the cut (4.91-4.94 ms at 16,384), so per step `prune_frac` costs 1-2% over the
+matched `tau` (+0.08-0.09 ms at 16,384, +0.08-0.16 ms at 24,576), and at p = 0.2 it saves only 0.06 ms of forward
+over no cut (the selection eats most of the 1-row saving). Deployed int8 forward, ms:
+
+| cut | rows read | B = 1 | B = 64 | B = 4,096 | B = 16,384 | frac vs matched tau (4,096 / 16,384) |
+| --- | --- | --- | --- | --- | --- | --- |
+| none | 5.01 | 0.018 | 0.013 | 0.384 | 1.486 | |
+| prune_frac 0.2 / tau 0.067 | 4.01 | 0.018 / 0.018 | 0.013 / 0.013 | 0.365 / 0.340 | 1.419 / 1.319 | +7.3% / +7.6% |
+| prune_frac 0.3 / tau 0.117 | 3.38 | 0.018 / 0.018 | 0.013 / 0.014 | 0.332 / 0.308 | 1.287 / 1.191 | +7.8% / +8.0% |
+| prune_frac 0.4 / tau 0.153 | 3.00 | 0.018 / 0.018 | 0.014 / 0.014 | 0.312 / 0.288 | 1.207 / 1.114 | +8.1% / +8.4% |
+
+The selection costs 6.5-7.5% of the training forward and 7-8.5% of the deploy forward against a global threshold
+with the same reads, slightly more than on the RTX 5090 (5-8%); at B = 1 / 64 both are latency bound and equal.
+`bench_ladder_frac` (the 5090 table's setup: int8 + shift 8, p = 0.4 vs tau 0.153) on the H100: train fwd
+plain / tau / frac 0.636 / 0.548 / 0.572 ms at 4,096, 1.756 / 1.406 / 1.500 at 16,384, 2.506 / 1.982 / 2.126 at
+24,576 (frac vs tau +4.3 / +6.7 / +7.2%); deploy 0.388 / 0.299 / 0.323, 1.508 / 1.156 / 1.252, 2.260 / 1.734 / 1.879
+(+8.1 / +8.2 / +8.4%); a repeat agreed within 0.2%.
+
+Nsight Compute on the H100 **at 74e42b74** (before 4504cf19; not re-captured). B = 16,384, one champion training
+step; ncu runs the kernels at base clocks, so durations are 10-15% above the benchmark's; per-kernel times at full
+clocks from the PyTorch profiler: forward kernel 2.32 ms, backward 4.50, finalize 0.21, other 0.17 per step:
 
 | kernel | time | issue slots busy | L2 throughput | DRAM throughput | L2 hit | occupancy (achieved / theoretical) | registers | top limiter |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -477,9 +520,9 @@ backward 4.50, finalize 0.21, other 0.17 per step):
 | deployed int8 forward, B = 4,096 | 0.47 ms | 62% | 23% | | | 48.8% / 50% | 64 | instruction issue: the int8 unpack and scale (1.66x the float32 read's instructions; ALU pipe 49%) |
 | fused float32 forward, B = 4,096 | 0.43 ms | 41% | 50% | | | 49.0% / 50% | 64 | L2 |
 
-Two H100-specific findings, both in the forward:
+Two H100-specific findings at 74e42b74, both in the forward:
 
-* **The affine-folded forward crosses a register cliff on sm_90.** The `FRead<float, 4, 1>` instantiation (the
+* **The affine-folded forward crossed a register cliff on sm_90 (fixed at 4504cf19: 64 registers, see above).** The `FRead<float, 4, 1>` instantiation (the
   champion: the multiplier applied to each row as it is read) uses 76 registers, so a 512-thread CTA needs 38,912
   registers and only one fits per SM (25% occupancy); the plain instantiation uses 64 and runs two (50%). The
   champion forward kernel takes 2.32 ms against 1.41 for the plain one (on the RTX 5090 the fold costs 0.07 ms). The
@@ -490,13 +533,16 @@ Two H100-specific findings, both in the forward:
   23% L2), so the 4x fewer bytes buy nothing (0.399 vs 0.391 ms float32); on the RTX 5090 (more SMs at higher
   clocks) it was 1.6x faster. `tau` still helps (0.222 ms at 0.33).
 
-Files: `benchmarks/results_ladder_2026-12-12/` holds `ladder_conf_bench_h100.json` / `.csv` / `.log` (and the
-repeat's log), the tau sweep (`tau_sweep.py`, `tau_sweep_h100.json`), the H100 / RTX 5090 side-by-side
-(`side_by_side_h100_5090.json`) and the test log. The report `doc/lutorch_ex/ladder_benchmark_report.pdf` collects
-both GPUs.
+Files: `benchmarks/results_ladder_2026-12-12_h100/` (this run, 4504cf19) holds `ladder_conf_bench_h100.json` / `.csv`
+/ `.log` and the repeat's `.json` / `.log`, the tau sweep (`tau_sweep.py`, `tau_sweep_h100{,_repeat}.json` / `.log`),
+the prune_frac sweep (`frac_sweep.py`, `frac_sweep_h100{,_repeat}.json` / `.log`), the `bench_ladder_frac` logs and
+the test log; `benchmarks/results_ladder_2026-12-12/` holds the 74e42b74 run. The report
+`doc/lutorch_ex/ladder_benchmark_report.pdf` is still built from the 74e42b74 numbers.
 
-Tests on sm_90: `pytest src/spiky/lutorch_ex/tests -k "ladder or thread_index" -q` with `LUTORCH_EX_LADDER_ORACLE`
-set: 408 passed, 0 skipped, 1688 deselected (15 s).
+Tests on sm_90 at 4504cf19: the whole `pytest src/spiky/lutorch_ex/tests -q` with `LUTORCH_EX_LADDER_ORACLE` set, in
+four chunks (the ladder files and the thread-index lint, the other files but `test_fused_vs_reference.py`, and that
+file in two halves by node id): **2258 passed, 0 failed, 0 skipped** (570 + 973 + 358 + 357; 14 min in total; 12
+warnings, all the CuBLAS determinism `UserWarning` of `test_index_dtype.py`).
 
 ### H100 (shared GPU), before the forward rewrite
 

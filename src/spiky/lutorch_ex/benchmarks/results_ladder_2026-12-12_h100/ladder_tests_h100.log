@@ -1,0 +1,15 @@
+# spiky lutorch_ex tests on H100 80GB HBM3 (sm_90), torch 2.9.1+cu130, commit 4504cf19, LUTORCH_EX_LADDER_ORACLE set
+# 2258 collected; run in four chunks (pytest -q -p no:cacheprovider)
+## chunk 1
+# test_ladder_{reference,fused,deploy}.py test_csrc_thread_index.py
+570 passed in 28.30s
+## chunk 2
+# all other files except test_fused_vs_reference.py
+973 passed, 12 warnings in 216.87s (0:03:36)
+## chunk 3
+# test_fused_vs_reference.py, node ids 1-358
+358 passed in 97.65s (0:01:37)
+## chunk 4
+# test_fused_vs_reference.py, node ids 359-715
+357 passed in 472.51s (0:07:52)
+## total: 2258 passed, 0 failed, 0 skipped (12 warnings: test_index_dtype CuBLAS determinism UserWarning)
