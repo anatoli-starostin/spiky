@@ -1,0 +1,19 @@
+lutorch_ex test suite at 4504cf19 on an RTX 5090 (sm_120), torch 2.9.1+cu130, LUTORCH_EX_LADDER_ORACLE set (research pareto16 package);
+PYTHONPATH=src python -m pytest <files> -q, in 4 chunks (2258 collected):
+
+chunk 1: test_ladder_reference.py test_ladder_fused.py test_ladder_deploy.py
+569 passed in 8.91s
+
+chunk 2: test_fused_vs_reference.py
+715 passed in 335.34s (0:05:35)
+
+chunk 3: test_addressing.py test_anchors.py test_bench.py test_bf16.py test_cartridge_internals.py test_cell_tv_dispatch.py test_confidence.py test_csrc_thread_index.py test_cta_order.py test_deploy.py test_extension_unavailable.py test_fused_confidence.py test_fused_manifesto_cuda.py test_fused_read.py test_index_dtype.py test_manifesto_hard.py test_manifesto_soft.py test_manifesto_softsign.py test_projection.py 
+=============================== warnings summary ===============================
+src/spiky/lutorch_ex/tests/test_index_dtype.py: 12 warnings
+  <site-packages>/torch/autograd/graph.py:841: UserWarning: Deterministic behavior was enabled with either `torch.use_deterministic_algorithms(True)` or `at::Context::setDeterministicAlgorithms(true)`, but this operation is not deterministic because it uses CuBLAS and you have CUDA >= 10.2. To enable deterministic behavior in this case, you must set an environment variable before running your PyTorch application: CUBLAS_WORKSPACE_CONFIG=:4096:8 or CUBLAS_WORKSPACE_CONFIG=:16:8. For more information, go to https://docs.nvidia.com/cuda/cublas/index.html#results-reproducibility (Triggered internally at /pytorch/aten/src/ATen/Context.cpp:304.)
+    return Variable._execution_engine.run_backward(  # Calls into the C++ engine to run the backward pass
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+627 passed, 12 warnings in 77.23s (0:01:17)
+
+chunk 4: test_projection_bf16.py test_projection_fp8.py test_projection_io_dims.py test_quantised_confidence.py test_read_top_n_required.py test_reference_large_batch.py test_reference_low_precision.py test_requires_extension.py test_shape_contract.py test_single_anchor.py test_table_dropout_and_cell_tv.py test_triton_cache.py 
+347 passed in 36.90s

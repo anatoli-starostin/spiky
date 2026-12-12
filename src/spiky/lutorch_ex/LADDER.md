@@ -216,6 +216,57 @@ sm_90 and sm_120 only). The run takes about 5 minutes (`--quick`: about one).
 
 ## Numbers
 
+### RTX 5090 (clean GPU), rerun at 4504cf19 (table-level cut)
+
+`bench_ladder.py --baseline-dir ...` at 4504cf19 on the same RTX 5090 (sm_120, torch 2.9.1+cu130), idle before each
+run (nvidia-smi 0%, 34 MiB, no process), two repeats. The repeats agree within 0.4% (median; at most 7% on the
+launch-bound B = 1 / 64 rows), and every row reproduces the tables below (74e42b74 / cbc065d1) within 3%: the
+`prune_frac` code path costs nothing when `p = 0`. Mean of the two repeats, ms:
+
+| B | cartridge | fwd | bwd | step | peak MiB |
+| --- | --- | --- | --- | --- | --- |
+| 16,384 | research (affine, dropout 0.2) | 1.42 | 7.06 | 8.47 | 568 |
+| 16,384 | ladder plain | 1.29 | 5.26 | 6.54 | 240 |
+| 16,384 | ladder champion (affine, dropout 0.2) | 1.17 | 4.67 | **5.83** | 248 |
+| 16,384 | ladder + int8 | 1.08 | 4.61 | 5.69 | 344 |
+| 16,384 | ladder + int4 | 1.08 | 4.61 | 5.69 | 344 |
+| 16,384 | ladder + tau 0.33 | 0.61 | 4.61 | 5.22 | 248 |
+| 16,384 | ladder + int8 + shift + tau 0.33 | 0.85 | 4.53 | 5.38 | 344 |
+| 16,384 | ladder bf16 latent + int8 | 1.02 | 4.50 | 5.52 | 296 |
+| 16,384 | conf n=2 (single nap 10, global) | 0.85 | 2.49 | **3.33** | 504 |
+| 16,384 | conf n=1 (single nap 10, global) | 0.67 | 1.74 | 2.41 | 504 |
+| 16,384 | conf p2_int8 STE n=2 (pairs nap 8) | 0.72 | 2.63 | 3.35 | 464 |
+| 24,576 | research (affine, dropout 0.2) | 2.08 | 10.22 | 12.30 | 756 |
+| 24,576 | ladder plain | 1.93 | 7.87 | 9.80 | 264 |
+| 24,576 | ladder champion (affine, dropout 0.2) | 1.78 | 6.87 | **8.65** | 276 |
+| 24,576 | ladder + int8 | 1.48 | 6.80 | 8.28 | 372 |
+| 24,576 | ladder + int4 | 1.48 | 6.81 | 8.29 | 372 |
+| 24,576 | ladder + tau 0.33 | 0.91 | 6.79 | 7.71 | 276 |
+| 24,576 | ladder + int8 + shift + tau 0.33 | 1.14 | 6.67 | 7.81 | 372 |
+| 24,576 | ladder bf16 latent + int8 | 1.42 | 6.70 | 8.12 | 324 |
+| 24,576 | conf n=2 (single nap 10, global) | 1.22 | 3.70 | **4.92** | 709 |
+| 24,576 | conf n=1 (single nap 10, global) | 0.96 | 2.50 | 3.46 | 709 |
+| 24,576 | conf p2_int8 STE n=2 (pairs nap 8) | 1.08 | 3.93 | 5.00 | 685 |
+
+Inference (eval, no grad), ms per call:
+
+| cartridge | B = 1 | B = 64 | B = 4,096 |
+| --- | --- | --- | --- |
+| research, float32 | 0.155 | 0.166 | 0.503 |
+| ladder fused, float32 table (affine) | 0.020 | 0.018 | 0.347 |
+| ladder deployed int8 | 0.010 | 0.010 | 0.216 |
+| ladder deployed int4 | 0.009 | 0.010 | 0.210 |
+| ladder deployed int8 + tau 0.33 | 0.010 | 0.008 | 0.133 |
+| conf fused float32, n=2 (single nap 10) | 0.017 | 0.023 | 0.266 |
+| conf deployed p2 int8, n=2 (pairs nap 8) | 0.014 | 0.022 | 0.124 |
+| conf deployed p2 int8, n=1 (pairs nap 8) | 0.014 | 0.016 | 0.097 |
+
+Ladder over research per step: 1.45x (16,384) and 1.42x (24,576); conf n=2 over the ladder champion: 1.75x / 1.76x.
+The `prune_frac` rerun is in [Table-level cut](#table-level-cut-prune_frac-rtx-5090). Logs, JSON / CSV of both repeats,
+the mean (`summary_5090.json`, `summary.py`), the tau sweep and the test log:
+`benchmarks/results_ladder_2026-12-12_5090/`. Tests on sm_120 at 4504cf19, the whole `lutorch_ex` suite with the
+research oracle set: 2258 passed (ladder files 569).
+
 ### RTX 5090 (clean GPU), after the forward rewrite
 
 `bench_ladder.py --baseline-dir ...` on an RTX 5090 (sm_120, 170 SMs, 96 MiB L2; torch 2.9.1+cu130), idle before the
@@ -537,6 +588,45 @@ matched to the same 3.00 reads/table and the unpruned ladder (4.87 reads/table):
 
 The selection costs 5-8% of the forward against a global threshold with the same reads, and the cut forward stays
 10-15% faster than the unpruned one. At B = 1 / 64 (latency bound) the deploy read takes 9.8 / 9.7 us vs 9.1 / 9.0.
+
+**Rerun with p = 0.2, 0.3, 0.4 and the full step** (4504cf19, idle RTX 5090, two repeats within 0.6%, mean;
+`benchmarks/results_ladder_2026-12-12_5090/prune_frac_bench.py`). The `bench_ladder` setups: training = the
+champion (affine, dropout 0.2, no shift) with float32 or int8 (STE) tables, fwd / step ms from `train_timings`;
+deploy = the int8 payload (affine folded) of one cartridge, `eval_ms`. For each `p`, `prune_tau` is bisected on the
+same cartridge to the same reads per (sample, table) (`read_stats` on 4,096 samples; unpruned 5.01 reads):
+
+| table | B | p | reads | matched tau | fwd plain / tau / frac | step plain / tau / frac | fwd frac vs tau |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| fp32 | 16,384 | 0.2 | 4.01 | 0.067 | 1.202 / 1.062 / 1.099 | 5.87 / 5.71 / 5.76 | +3.6% |
+| fp32 | 16,384 | 0.3 | 3.38 | 0.117 | 1.202 / 0.943 / 0.981 | 5.87 / 5.59 / 5.64 | +4.0% |
+| fp32 | 16,384 | 0.4 | 3.00 | 0.153 | 1.202 / 0.869 / 0.912 | 5.87 / 5.51 / 5.56 | +4.9% |
+| fp32 | 24,576 | 0.2 | 4.01 | 0.067 | 1.859 / 1.588 / 1.642 | 8.66 / 8.39 / 8.44 | +3.4% |
+| fp32 | 24,576 | 0.3 | 3.38 | 0.117 | 1.859 / 1.410 / 1.467 | 8.66 / 8.19 / 8.26 | +4.1% |
+| fp32 | 24,576 | 0.4 | 3.00 | 0.153 | 1.859 / 1.301 / 1.361 | 8.66 / 8.08 / 8.16 | +4.7% |
+| int8 | 16,384 | 0.2 | 4.01 | 0.067 | 1.089 / 1.039 / 1.097 | 5.74 / 5.70 / 5.76 | +5.6% |
+| int8 | 16,384 | 0.3 | 3.38 | 0.117 | 1.089 / 0.980 / 1.038 | 5.74 / 5.64 / 5.70 | +5.9% |
+| int8 | 16,384 | 0.4 | 3.00 | 0.153 | 1.089 / 0.946 / 1.003 | 5.74 / 5.60 / 5.67 | +6.0% |
+| int8 | 24,576 | 0.2 | 4.01 | 0.067 | 1.527 / 1.424 / 1.510 | 8.35 / 8.24 / 8.34 | +6.0% |
+| int8 | 24,576 | 0.3 | 3.38 | 0.117 | 1.527 / 1.338 / 1.423 | 8.35 / 8.15 / 8.25 | +6.3% |
+| int8 | 24,576 | 0.4 | 3.00 | 0.153 | 1.527 / 1.286 / 1.370 | 8.35 / 8.09 / 8.19 | +6.5% |
+
+Deploy (int8), ms (us at B = 1 / 64), matched tau / frac and frac vs tau:
+
+| B | plain | p = 0.2 | p = 0.3 | p = 0.4 |
+| --- | --- | --- | --- | --- |
+| 1 | 8.9 us | 9.0 / 9.6 us (+6.8%) | 9.0 / 9.6 us (+6.7%) | 9.0 / 9.7 us (+7.3%) |
+| 64 | 9.5 us | 9.2 / 10.0 us (+8.4%) | 9.1 / 9.9 us (+8.3%) | 8.7 / 9.5 us (+8.7%) |
+| 4,096 | 0.218 | 0.206 / 0.219 (+6.3%) | 0.187 / 0.202 (+7.6%) | 0.176 / 0.190 (+7.8%) |
+| 16,384 | 0.851 | 0.800 / 0.851 (+6.3%) | 0.726 / 0.782 (+7.7%) | 0.682 / 0.738 (+8.2%) |
+| 24,576 | 1.362 | 1.217 / 1.301 (+6.9%) | 1.099 / 1.186 (+7.9%) | 1.031 / 1.117 (+8.3%) |
+
+The selection costs 3.5-5% of the float32 training forward and 6-6.5% of the int8 one against the matched tau, and
+6-8% of the deploy read; it is about the same at every `p` (the per-step place is computed whenever `c > 0`). With
+the cheaper int8 reads, `p = 0.2` only pays for its selection: training forward and deploy read equal the unpruned
+ones (int8 1.097 vs 1.089 ms, deploy 0.219 vs 0.218 at 4,096); `p = 0.4` saves 24% of the float32 training forward
+(0.91 vs 1.20 ms at 16,384), 8% of the int8 one and 13-18% of the deploy read at B >= 4,096. In the full step the
+cut is small either way (the backward is unchanged): -5% (float32, p = 0.4) and -1% (int8), and frac steps
+0.05-0.1 ms slower than the matched tau.
 
 ## Limits and what is left
 
