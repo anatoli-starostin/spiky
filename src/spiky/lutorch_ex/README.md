@@ -273,6 +273,7 @@ lutorch_ex/
 │   ├── bench_compare.py                        two snapshots of one machine -> comparison figures
 │   ├── bench_devices.py                        two snapshots of two devices -> comparison figures
 │   ├── bench_ladder.py                         the ladder cartridge's benchmark (LADDER.md)
+│   ├── ladder_ranking/                         microbenchmark of per-thread ladder ranking methods (LADDER.md)
 │   ├── bench_snapshot.py                       performance snapshot of every class, one fresh process per cell
 │   └── results_2026-10-15/                     H100 and RTX 5090 records, comparison figures (11 files)
 ├── cartridges/
