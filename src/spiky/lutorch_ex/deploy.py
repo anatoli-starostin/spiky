@@ -113,10 +113,15 @@ def export_deployment(model: nn.Module, path: str) -> dict:
         payload = mod.cartridge.to_deployment()
         if payload.get("format") == "dense":
             continue   # non-quant cartridge: handled by the backbone state_dict, unchanged
-        if not mod.has_decompress:
+        scale = payload.get("decompress_scale")                  # [out_features], or None: nothing to fold
+        if scale is not None and not mod.has_decompress:
             raise ValueError(f"{name}: deployment export needs a decompress Linear to fold the pow2 scale into")
-        scale = payload["decompress_scale"]                      # [out_features]
-        dec_w = (mod.decompress.weight.detach().cpu() * scale.reshape(1, -1).cpu()).contiguous()  # EXACT pow2 fold
+        dec_w = None
+        if mod.has_decompress:
+            dec_w = mod.decompress.weight.detach().cpu()
+            if scale is not None:
+                dec_w = dec_w * scale.reshape(1, -1).cpu()       # EXACT pow2 fold
+            dec_w = dec_w.contiguous()
         for key, t in payload["tensors"].items():
             tensors[f"{name}::{key}"] = t
         has_compress_bias = False
@@ -125,22 +130,25 @@ def export_deployment(model: nn.Module, path: str) -> dict:
             if mod.compress.bias is not None:
                 tensors[f"{name}::compress.bias"] = mod.compress.bias.detach()
                 has_compress_bias = True
-        tensors[f"{name}::decompress.weight"] = dec_w
-        if mod.decompress.bias is not None:
-            tensors[f"{name}::decompress.bias"] = mod.decompress.bias.detach()
+        has_decompress_bias = False
+        if dec_w is not None:
+            tensors[f"{name}::decompress.weight"] = dec_w
+            if mod.decompress.bias is not None:
+                tensors[f"{name}::decompress.bias"] = mod.decompress.bias.detach()
+                has_decompress_bias = True
         # input_dim / output_dim are the wrapper's widths (they may differ); "d_model" is kept for
         # readers of older files and is only meaningful (and only written) when the two are equal.
         dims = {"input_dim": mod.input_dim, "output_dim": mod.output_dim}
         if mod.input_dim == mod.output_dim:
             dims["d_model"] = mod.input_dim
         # The wrapper's own options, so the rebuilt ProjectionMHL runs its GEMMs exactly as the exported one did.
-        wrapper = {"has_compress": mod.has_compress,
+        wrapper = {"has_compress": mod.has_compress, "has_decompress": mod.has_decompress,
                    "projection_dtype": _dtype_name(mod.projection_dtype),
                    "fp8_projections": sorted(mod.fp8_projections),
                    "compress_fp8_out_dtype": _dtype_name(mod.compress_fp8_out_dtype)}
         meta["ffns"][name] = {**payload["meta"], "format": payload["format"], **dims, **wrapper,
                               "has_compress_bias": has_compress_bias,
-                              "has_decompress_bias": mod.decompress.bias is not None}
+                              "has_decompress_bias": has_decompress_bias}
         compacted.append(name)
     # backbone: everything NOT inside a compacted FFN (the compacted FFNs are rebuilt from the int8 payload)
     for n, p in model.state_dict().items():
@@ -202,8 +210,10 @@ def load_deployment(path: str, make_skeleton: Callable[[], nn.Module], device=No
         in_dim = ff.get("input_dim", ff.get("d_model"))
         out_dim = ff.get("output_dim", ff.get("d_model"))
         has_compress = ff.get("has_compress", True)
+        has_decompress = ff.get("has_decompress", True)        # older files always had a decompress
         proj = ProjectionMHL(dep, input_dim=in_dim, output_dim=out_dim, compress=has_compress,
-                             bias=ff["has_decompress_bias"], device=device,
+                             decompress=has_decompress,
+                             bias=ff["has_decompress_bias"] if has_decompress else ff["has_compress_bias"], device=device,
                              fp8_projections=tuple(ff.get("fp8_projections", ())),
                              compress_fp8_out_dtype=_dtype_from_name(ff.get("compress_fp8_out_dtype", "float32")),
                              projection_dtype=_dtype_from_name(ff.get("projection_dtype")))
@@ -212,7 +222,8 @@ def load_deployment(path: str, make_skeleton: Callable[[], nn.Module], device=No
                 proj.compress.weight.copy_(tensors[f"{name}::compress.weight"].to(proj.compress.weight.device))
             if ff["has_compress_bias"]:
                 proj.compress.bias.copy_(tensors[f"{name}::compress.bias"].to(proj.compress.bias.device))
-            proj.decompress.weight.copy_(tensors[f"{name}::decompress.weight"].to(proj.decompress.weight.device))
+            if has_decompress:
+                proj.decompress.weight.copy_(tensors[f"{name}::decompress.weight"].to(proj.decompress.weight.device))
             if ff["has_decompress_bias"]:
                 proj.decompress.bias.copy_(tensors[f"{name}::decompress.bias"].to(proj.decompress.bias.device))
         _set_submodule(model, name, proj)

@@ -1,0 +1,433 @@
+% The ladder cartridge of lutorch_ex: kernels and benchmark on the H100 and the RTX 5090.
+% Build: pdflatex -interaction=nonstopmode -halt-on-error ladder_benchmark_report.tex (twice, for the references).
+% Figures fig_ladder_{step,infer,tau}.pdf are plotted from src/spiky/lutorch_ex/benchmarks/results_ladder_2026-12-12/
+% (the H100 benchmark json, the tau sweep json, and the H100 / RTX 5090 side-by-side json). RTX 5090 numbers are the
+% clean-GPU runs recorded in src/spiky/lutorch_ex/LADDER.md.
+% Uses only geometry, lmodern, amsmath, booktabs, tabularx, xcolor, graphicx, hyperref (no tikz / listings / caption).
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,array,tabularx}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=black,citecolor=blue!60!black,urlcolor=blue!60!black,
+  pdftitle={The ladder cartridge: kernels and benchmark},pdfauthor={Anatoly Starostin}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\renewcommand{\arraystretch}{1.3}
+\renewcommand{\topfraction}{0.85}
+\renewcommand{\textfraction}{0.1}
+\renewcommand{\bottomfraction}{0.5}
+\DeclareRobustCommand{\code}[1]{{\renewcommand{\_}{\textunderscore\allowbreak}\texttt{#1}}}
+\newcommand{\term}[1]{\textbf{#1}}
+\newcommand{\best}[1]{\textbf{#1}}
+\newcolumntype{R}{>{\raggedleft\arraybackslash}X}
+
+\title{\vspace{-2.5em}\textbf{The ladder cartridge of \code{lutorch\_ex}}\\[2pt]\large Kernels and benchmark on the H100 and the RTX 5090}
+\author{Anatoly Starostin, DeepSpike Inc.\\[3pt]\normalsize December 2026}
+\date{}
+\begin{document}
+\maketitle
+\vspace{-3.5em}
+
+\section*{Abstract}
+
+The ladder is a lookup-table layer of the \code{lutorch\_ex} library whose read is a piecewise-linear
+function of its probe margins: each table returns a sum of at most $k$ rows, weighted by the gaps of the
+sorted margins. This report describes its CUDA kernels (a forward that ranks the margins with a sorting
+network, a table-major backward, and an int8 / int4 deployment kernel) and measures them on an NVIDIA H100
+and an NVIDIA RTX 5090, against the research kernel the layer was ported from and against the confidence
+cartridge of the same library at the same shape. At the reference layer (512 tables of 1024 cells $\times$ 48
+channels, batch 16{,}384) a training step takes 7.33\,ms on the H100 and 5.78\,ms on the RTX 5090, against
+13.57 and 8.47\,ms for the research kernel. The confidence cartridge steps 1.7--1.9$\times$ faster (3.84 and
+3.33\,ms) because its backward writes 2 cells per table instead of about 5. At batch 4{,}096 the deployed
+int8 ladder with a step threshold $\tau = 0.33$ and the deployed int8 confidence cartridge are within 15\%
+of each other on both GPUs. Nsight Compute on the H100 shows that the reference configuration's forward
+runs at 25\% occupancy because of its register count, which accounts for most of the H100's gap to the
+RTX 5090. All numbers are speed only; model quality is not measured here.
+
+% ======================================================================================================
+\section{The ladder}\label{sec:maths}
+
+A table has $k$ probes (the \code{nap} of the library, $k = 10$ here). Probe $j$ reads one input coordinate,
+$u_j = z_{a_j}$ (\term{single} anchors), or the difference of two, $u_j = z_{a_j} - z_{b_j}$ (\term{pairs}), and
+is bit $k-1-j$ of the cell index. The table holds $2^k$ rows of $d_\text{out}$ values.
+
+\begin{enumerate}
+\item Clamp the margins, $m_j = \max(u_j, 0)$, and sort them ascending: $m_{(1)} \le \dots \le m_{(k)}$.
+\item Step $i$ has the weight $w_i = m_{(i)} - m_{(i-1)}$ (with $m_{(0)} = 0$) and the cell $C_i$ whose bits
+  are the probes of rank $\ge i$ with a positive margin.
+\item The table reads $y = \sum_i w_i\, W[C_i]$. A group of tables adds its reads.
+\end{enumerate}
+
+This is the closed form of a loop: read the cell of the positive probes times their smallest margin, subtract
+that margin from all of them, drop the probes that reach zero, repeat. A step of weight zero reads nothing,
+cell 0 never contributes, and a table whose margins are all negative returns zero. The cells are constants for
+the gradient: row $W[C_i]$ receives $w_i\, g$ (with $g$ the output gradient), and the margin of the probe at
+rank $r$ receives $[u > 0]\,(R_r - R_{r+1})$, where $R_i = W[C_i] \cdot g$ and $R_{k+1} = 0$.
+
+\textbf{Options.} Each is the identity when off, and they compose in this order:
+
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+option & effect \\
+\midrule
+\code{table\_affine} & per-table, per-channel $a_t \cdot \text{read}_t + b_t$ (zero at init); $a_t$ is folded into the rows \\
+\code{table\_quant} int8 / int4 & the effective table $W a$ quantised symmetrically per (table, channel) or per row; straight-through gradient \\
+\code{step\_shift\_levels} $L$ & step weights rounded to powers of two in an $L$-level exponent window; straight-through \\
+\code{prune\_tau} $\tau$ & steps with $0 < w < \tau$ are not read; their weight moves to the nearest kept step; straight-through \\
+\code{table\_dropout\_rate} $p$ & whole tables dropped in training, kept ones scaled by $1/(1-p)$ \\
+\bottomrule
+\end{tabularx}
+
+The \term{reference configuration} benchmarked below is the layer that a model sweep selected: 8 groups of 64
+tables (512 tables), $k = 10$ single probes that may read any of the $8 \times 48 = 384$ input coordinates
+(global probes), $d_\text{out} = 48$, the per-table affine and table dropout $0.2$. Its tables hold
+25.2\,M values (96\,MiB in float32). It is labelled ``champion'' in the benchmark output.
+
+% ======================================================================================================
+\section{Kernels}\label{sec:kernels}
+
+All kernels are in one CUDA source, JIT-built for the visible GPU; nothing in them is architecture-specific
+except the vector reduction \code{red.global.add.v4.f32}, used on sm\_90 and newer.
+
+\textbf{Forward (training and deployment).} A thread block serves one group, a set of samples and the group's
+tables. Blocks are ordered group-major, so the tables of the running blocks (one group: 12.6\,MB in float32)
+stay in L2. The block works in rounds of two phases.
+\begin{itemize}
+\item \term{Items.} One thread per (sample, table) gathers the $k$ margins and ranks them in registers with a
+  sorting network (4, 8, 10, 12 or 16 inputs; padding probes have margin 0 and no cell bit). In rank order the
+  steps are trivial: the cell is the suffix OR of the probe bits, the weight the gap of the sorted margins. The
+  threshold $\tau$, the power-of-two rounding, the dropout scale and the dequantisation scale are applied here.
+  The non-zero steps are written to shared memory as (row, weight) items, compacted per sample by a segmented
+  scan in a fixed order.
+\item \term{Rows.} Lanes form stripes of $d_\text{out}/4$ lanes (12 at $d_\text{out} = 48$). A stripe reads an
+  item's row with one 16-byte load per lane (8 bytes for bfloat16, 4 / 2 for int8 / int4) and accumulates in
+  registers; stripes that share a sample add their partial sums in shared memory at the end. With the affine,
+  the multiplier is applied to each row as it is read, so no effective table is written; with quantisation, the
+  forward reads an int8 copy of the quantised table.
+\end{itemize}
+A block has 512 threads when the batch fills the GPU, else 256; small batches take fewer samples per block,
+then split the tables across blocks.
+
+\textbf{Backward (table-major).} A block serves one table and a chunk of samples, with chunks sized so the
+tables in flight fit in a quarter of L2. A team of 16 lanes per (sample, table) ranks the margins by all-pairs
+comparison (ties by probe index, as the gradient requires), reads every positive step's row once, computes
+$R_i$ by butterfly shuffles, sends the margin gradients $R_i - R_\text{succ}$ to the input gradient and
+$w_i\, g$ to the table gradient with one 16-byte global reduction per lane. A finalize kernel applies the
+straight-through fold of the affine and the quantisation.
+
+\textbf{Deployment.} The same forward kernel on the int8 / int4 table and its scales: row scales fold into
+the item's weight, (table, channel) scales multiply the four values of a 16-byte load. Inference needs one
+kernel launch per call.
+
+\textbf{Ranking microbenchmark} (RTX 5090, one thread per table, 16 tables per thread from registers; ns per
+table over the GPU and static SASS instruction count):
+
+\begin{tabularx}{\linewidth}{@{}X r r r@{}}
+\toprule
+method & $k = 8$ & $k = 10$ & $k = 16$ \\
+\midrule
+research: all-pairs rank count, array of 16, runtime $k$ & 0.026 & 0.038 & 0.067 \\
+the same, array of $k$ & 0.0085 / 1300 & 0.0133 / 2000 & 0.034 \\
+all-pairs, one compare per unordered pair & 0.0047 / 820 & 0.0074 / 1280 & 0.018 / 3200 \\
+successive minima of the positive probes (early exit) & 0.0054 & 0.0081 & 0.019 \\
+\best{sorting network on (margin, probe bit)} (19 / 29 / 63 compare-exchanges) & \best{0.0028 / 160} & \best{0.0039 / 220} & \best{0.0075 / 460} \\
+sorting network, ties by probe index & 0.0037 / 220 & 0.0070 / 380 & 0.0128 / 700 \\
+sorting network + $\tau$ merge + power-of-two & 0.0071 & 0.0095 & 0.017 \\
+\bottomrule
+\end{tabularx}
+
+At the reference shape (8.4\,M (sample, table) pairs per step) the sorting network costs about 0.03\,ms,
+against 0.32\,ms for the research ranking. Ties need no order in the forward: tied probes only reorder
+zero-weight steps, which are not read.
+
+\textbf{The forward rewrite.} The first version of the forward ranked with 16-lane teams, as the backward
+still does. Replacing it with one thread per (sample, table) and the sorting network changed the forward
+kernel on the RTX 5090 (batch 16{,}384, tables as a precomputed effective table, dropout 0.2) as follows,
+measured with kernel variants that skip the row loads or the item build:
+
+\begin{tabularx}{\linewidth}{@{}X r r r r@{}}
+\toprule
+forward kernel & staging, output & ranking, steps & row reads & total (ms) \\
+\midrule
+before (16-lane teams) & 0.07 & 0.72 & 0.89 & 1.69 \\
+research kernel & 0.18 & 0.43 & 0.63 & 1.24 \\
+after (sorting network) & 0.07 & 0.22 & $\approx$0.82 & 1.11 \\
+\bottomrule
+\end{tabularx}
+
+The row reads now run at the L2 ceiling of the RTX 5090 for random 192-byte rows from an L2-resident region
+(about 8\,TB/s in a microbenchmark; the forward reads 8.1\,GB of rows at about 9\,TB/s, with some L1 hits).
+The whole training forward of the cartridge (dropout mask and table preparation included) went from 1.87 to
+1.16\,ms in the reference configuration, from 1.77 to 1.29\,ms without affine and dropout, and from 1.36 to
+0.59\,ms with $\tau = 0.33$.
+
+% ======================================================================================================
+\section{Benchmark setup}\label{sec:setup}
+
+\code{benchmarks/bench\_ladder.py} times the reference layer with inputs $x \sim \mathcal N(0, 1)$ of shape
+$[B, 8, 48]$ and tables $\sim \mathcal N(0, 0.02)$: training (forward, backward, step, peak memory above the
+inputs) at $B = 16{,}384$ and $24{,}576$ for each option, inference at $B = 1, 64, 4{,}096$, the research
+kernel the cartridge was ported from (same maths, affine zero-init, dropout 0.2), and the confidence cartridge
+at the same shape. Times are CUDA events, the median over 3 rounds of the mean over the repetitions.
+
+\textbf{The confidence cartridge} reads the $n$ best cells of each table and blends them (\code{read\_top\_n}
+$= n$). For the comparison it sees the same input as one 384-wide head, so each of its 8 groups of 64 tables
+may probe any coordinate (its form of global probes). The float32 class runs single anchors at $k = 10$, the
+ladder's geometry. Its quantised classes (power-of-two int8, ``p2\_int8'') run only pairs anchors with
+$k \le 8$, so their rows use pairs at $k = 8$ (256-cell tables, 4$\times$ smaller), with a float32 row at the
+same geometry to separate quantisation from geometry. Options are the classes' defaults.
+
+\textbf{GPUs.} H100 80GB HBM3 (sm\_90, 132 SMs, 50\,MiB L2, 3.35\,TB/s DRAM) and RTX 5090 (sm\_120, 170 SMs,
+96\,MiB L2), both with torch 2.9.1 and CUDA 13.0, both idle before the run (0\% utilisation, no other
+process). On the H100 a second run agreed with the first within 1\%.
+
+% ======================================================================================================
+\section{Results}\label{sec:results}
+
+\subsection{Training}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}X r r r r r@{}}
+\toprule
+ & \multicolumn{2}{c}{H100} & \multicolumn{2}{c}{RTX 5090} & \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+cartridge, $B = 16{,}384$ & fwd / bwd / step & MiB & fwd / bwd / step & MiB & H100/5090 \\
+\midrule
+research kernel & 3.50 / 10.07 / 13.57 & 568 & 1.42 / 7.05 / 8.47 & 568 & 1.60 \\
+ladder plain (no affine, no dropout) & 1.41 / 5.02 / 6.42 & 240 & 1.29 / 5.16 / 6.45 & 240 & 1.00 \\
+ladder reference configuration & 2.36 / 4.97 / \best{7.33} & 248 & 1.16 / 4.61 / \best{5.78} & 248 & 1.27 \\
+ladder + int8 (STE) & 1.64 / 4.96 / 6.60 & 344 & 1.08 / 4.60 / 5.68 & 344 & 1.16 \\
+ladder + int4 (STE) & 1.64 / 4.96 / 6.60 & 344 & 1.08 / 4.60 / 5.67 & 344 & 1.16 \\
+ladder + $\tau = 0.33$ & 1.38 / 4.96 / 6.34 & 248 & 0.59 / 4.57 / 5.15 & 248 & 1.23 \\
+ladder bf16 latent + int8 & 1.62 / 4.88 / 6.49 & 296 & 1.02 / 4.50 / 5.52 & 296 & 1.18 \\
+conf $n=2$ (single, $k=10$) & 1.20 / 2.64 / \best{3.84} & 504 & 0.86 / 2.48 / \best{3.33} & 504 & 1.15 \\
+conf $n=1$ (single, $k=10$) & 0.81 / 1.85 / 2.66 & 504 & 0.67 / 1.73 / 2.40 & 504 & 1.11 \\
+conf $n=2$, bf16 latent & 0.91 / 2.50 / 3.41 & 552 & 0.57 / 2.43 / 3.01 & 552 & 1.13 \\
+conf $n=2$, per-head probes & 0.92 / 2.38 / 3.30 & 144 & 0.50 / 2.15 / 2.64 & 144 & 1.25 \\
+conf $n=2$ float32 (pairs, $k=8$) & 0.73 / 2.55 / 3.29 & 432 & 0.67 / 2.25 / 2.91 & 432 & 1.13 \\
+conf p2\_int8 STE $n=2$ (pairs, $k=8$) & 1.00 / 2.13 / 3.13 & 464 & 0.72 / 2.62 / 3.35 & 464 & 0.93 \\
+conf p2\_int8 STE $n=1$ (pairs, $k=8$) & 0.84 / 1.49 / 2.33 & 464 & 0.51 / 1.62 / 2.13 & 464 & 1.10 \\
+\bottomrule
+\end{tabularx}
+\textit{Table 1.} Training at $B = 16{,}384$, ms and peak MiB above the inputs. The last column is the step
+time on the H100 over the RTX 5090.
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}X r r r r r@{}}
+\toprule
+ & \multicolumn{2}{c}{H100} & \multicolumn{2}{c}{RTX 5090} & \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+cartridge, $B = 24{,}576$ & fwd / bwd / step & MiB & fwd / bwd / step & MiB & H100/5090 \\
+\midrule
+research kernel & 5.19 / 14.76 / 19.95 & 756 & 2.07 / 10.20 / 12.27 & 756 & 1.63 \\
+ladder plain & 2.08 / 7.36 / 9.44 & 264 & 1.95 / 7.91 / 9.86 & 264 & 0.96 \\
+ladder reference configuration & 3.49 / 7.35 / \best{10.85} & 276 & 1.77 / 6.86 / \best{8.63} & 276 & 1.26 \\
+ladder + int8 (STE) & 2.32 / 7.24 / 9.56 & 372 & 1.48 / 6.79 / 8.27 & 372 & 1.16 \\
+ladder + int4 (STE) & 2.32 / 7.24 / 9.56 & 372 & 1.48 / 6.78 / 8.26 & 372 & 1.16 \\
+ladder + $\tau = 0.33$ & 2.02 / 7.36 / 9.38 & 276 & 0.89 / 6.81 / 7.69 & 276 & 1.22 \\
+ladder bf16 latent + int8 & 2.30 / 7.16 / 9.45 & 324 & 1.41 / 6.79 / 8.20 & 324 & 1.15 \\
+conf $n=2$ (single, $k=10$) & 1.79 / 3.78 / \best{5.57} & 709 & 1.21 / 3.63 / \best{4.84} & 709 & 1.15 \\
+conf $n=1$ (single, $k=10$) & 1.20 / 2.65 / 3.85 & 709 & 0.95 / 2.49 / 3.45 & 709 & 1.12 \\
+conf $n=2$, bf16 latent & 1.35 / 3.58 / 4.93 & 757 & 0.85 / 3.57 / 4.42 & 757 & 1.12 \\
+conf $n=2$, per-head probes & 1.39 / 3.41 / 4.80 & 169 & 0.74 / 3.05 / 3.78 & 169 & 1.27 \\
+conf $n=2$ float32 (pairs, $k=8$) & 1.09 / 3.73 / 4.82 & 637 & 1.01 / 3.33 / 4.34 & 637 & 1.11 \\
+conf p2\_int8 STE $n=2$ (pairs, $k=8$) & 1.48 / 3.11 / 4.58 & 685 & 1.08 / 3.92 / 5.00 & 685 & 0.92 \\
+conf p2\_int8 STE $n=1$ (pairs, $k=8$) & 1.23 / 2.17 / 3.41 & 685 & 0.76 / 2.41 / 3.17 & 685 & 1.07 \\
+\bottomrule
+\end{tabularx}
+\textit{Table 2.} Training at $B = 24{,}576$, as Table 1.
+\end{table}
+
+Further ladder options on the H100 at $B = 16{,}384$ (fwd / bwd / step): int4 with row scales
+1.56 / 4.96 / 6.52, step shift with 8 levels 2.38 / 5.14 / 7.52, int8 + shift + $\tau = 0.33$
+1.09 / 5.14 / 6.23, bfloat16 input 2.33 / 4.90 / 7.23.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{fig_ladder_step.pdf}
+\textit{Figure 1.} Training step at $B = 16{,}384$ per option, split into forward (dark) and backward (light).
+\end{figure}
+
+\subsection{Inference}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}X r r r r r r r@{}}
+\toprule
+ & \multicolumn{3}{c}{H100} & \multicolumn{3}{c}{RTX 5090} & \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+cartridge & $B=1$ & 64 & 4{,}096 & $B=1$ & 64 & 4{,}096 & ratio \\
+\midrule
+research kernel (float32) & 0.177 & 0.230 & 1.083 & 0.155 & 0.166 & 0.504 & 2.15 \\
+ladder fused, float32 table & 0.041 & 0.038 & 0.391 & 0.020 & 0.017 & 0.348 & 1.12 \\
+ladder deployed int8 & 0.018 & \best{0.014} & 0.399 & \best{0.009} & 0.010 & 0.216 & 1.85 \\
+ladder deployed int4 & 0.019 & \best{0.014} & 0.407 & 0.010 & 0.009 & 0.210 & 1.94 \\
+ladder deployed int8 + shift 8 & \best{0.017} & \best{0.014} & 0.402 & \best{0.009} & 0.010 & 0.219 & 1.84 \\
+ladder deployed int8 + $\tau = 0.33$ & 0.019 & \best{0.014} & 0.222 & \best{0.009} & \best{0.008} & 0.128 & 1.73 \\
+ladder deployed int4 + shift + $\tau$ & 0.019 & \best{0.014} & 0.228 & \best{0.009} & \best{0.008} & 0.134 & 1.70 \\
+conf float32 $n=2$ (single, $k=10$) & 0.035 & 0.034 & 0.338 & 0.017 & 0.024 & 0.265 & 1.28 \\
+conf float32 $n=1$ (single, $k=10$) & 0.037 & 0.036 & 0.224 & 0.017 & 0.018 & 0.189 & 1.18 \\
+conf float32 $n=2$ (pairs, $k=8$) & 0.037 & 0.038 & 0.221 & 0.018 & 0.023 & 0.164 & 1.35 \\
+conf deployed p2 int8 $n=2$ (pairs, $k=8$) & 0.027 & 0.032 & 0.192 & 0.013 & 0.022 & 0.124 & 1.55 \\
+conf deployed p2 int8 $n=1$ (pairs, $k=8$) & 0.026 & 0.026 & \best{0.161} & 0.014 & 0.016 & \best{0.096} & 1.68 \\
+\bottomrule
+\end{tabularx}
+\textit{Table 3.} Inference (eval mode, no gradient), ms per call. The ratio is H100 over RTX 5090 at $B = 4{,}096$.
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{fig_ladder_infer.pdf}
+\textit{Figure 2.} Inference time against batch size, log axes, for five representative cartridges.
+\end{figure}
+
+\subsection{Rows, bytes and table sizes}
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}X r r r r r@{}}
+\toprule
+cartridge & rows & bytes & table / payload & H100 GB/s & 5090 GB/s \\
+\midrule
+ladder reference, float32 & 5.0 & 960 & 96.0\,MiB & 2{,}730 / 5{,}150 & 5{,}530 / 5{,}790 \\
+ladder int8 (training reads the int8 copy) & 5.0 & 240 & 24.1\,MiB deployed & 980 / 1{,}260 & 1{,}490 / 2{,}330 \\
+ladder int4 deployed & 5.0 & 120 & 12.1\,MiB deployed & 620 & 1{,}200 \\
+ladder + $\tau = 0.33$ (float32 / int8) & 1.67 & 320 / 80 & 96.0 / 24.1\,MiB & 1{,}560 / 760 & 3{,}640 / 1{,}310 \\
+conf $n=2$, float32, $k = 10$ & 2 & 384 & 96.0\,MiB & 2{,}690 / 2{,}380 & 3{,}760 / 3{,}030 \\
+conf $n=1$, float32, $k = 10$ & 1 & 192 & 96.0\,MiB & 1{,}990 / 1{,}800 & 2{,}410 / 2{,}130 \\
+conf $n=2$, float32, pairs $k = 8$ & 2 & 384 & 24.0\,MiB & 4{,}390 / 3{,}650 & 4{,}840 / 4{,}920 \\
+conf p2\_int8 STE $n=2$ (reads the float32 master) & 2 & 384 & 24.0\,MiB & 3{,}210 & 4{,}470 \\
+conf p2 int8 deployed $n=2$ / $n=1$ & 2 / 1 & 96 / 48 & 6.1\,MiB deployed & 1{,}050 / 630 & 1{,}630 / 1{,}050 \\
+\bottomrule
+\end{tabularx}
+\textit{Table 4.} Rows and bytes read per (sample, table) on these inputs (the ladder's rows are its positive
+steps, $\times 0.8$ kept tables in training), the table size, and the forward's logical bandwidth (training
+$B = 16{,}384$ / inference $B = 4{,}096$): the row bytes the loads request per second. Most of them are served by
+L2 and L1, so the figure is not DRAM traffic and may exceed the DRAM peak. The ladder's 25.2\,M parameters include
+the $2 \times 512 \times 48$ affine.
+\end{table}
+
+\subsection{Scaling with the step threshold $\tau$}
+
+On the H100 the threshold was swept from 0 to 1.5 in the reference configuration at $B = 16{,}384$ (same input).
+A linear fit over the rows read gives a training forward of $0.78 + 0.32$\,ms per row with the float32 table and
+$0.75 + 0.18$\,ms per row reading the int8 copy, and a deployed int8 forward at $B = 4{,}096$ of
+$0.117 + 0.057$\,ms per row. On the RTX 5090 the float32 fit is $0.30 + 0.17$\,ms per row. The fixed part is
+the dropout mask, the item build and the output; the per-row part is the L2 traffic. The backward still reads
+every positive step (straight-through), so $\tau = 0.33$ saves 1.0\,ms of the forward on the H100 and leaves
+the backward at 4.96\,ms: the threshold pays off mainly in deployment.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\linewidth]{fig_ladder_tau.pdf}
+\textit{Figure 3.} Training forward against the rows read per (sample, table), with linear fits.
+\end{figure}
+
+\subsection{Nsight Compute on the H100}
+
+One training step of the reference configuration at $B = 16{,}384$ and the inference forwards at
+$B = 4{,}096$. Nsight Compute runs the kernels at base clocks, so its durations are 10--15\% above the
+benchmark's; at full clocks the step splits into forward kernel 2.32\,ms, backward 4.50, finalize 0.21 and
+0.17 of small kernels.
+
+\begin{table}[H]
+\centering\small
+\begin{tabularx}{\linewidth}{@{}X r r r r r r@{}}
+\toprule
+kernel & ms & issue busy & L2 & DRAM & occupancy & regs \\
+\midrule
+forward, reference configuration (affine folded) & 2.67 & 33\% & 27\% & 3.8\% & 25\% & 76 \\
+forward, plain & 1.59 & 45\% & 55\% & 6.3\% & 49\% & 64 \\
+backward, reference configuration & 5.42 & 71\% & 56\% & 14.5\% & 48\% & 58 \\
+backward, plain & 5.66 & 73\% & 64\% & 13.6\% & 49\% & 58 \\
+deployed int8 forward, $B = 4{,}096$ & 0.47 & 62\% & 23\% & -- & 49\% & 64 \\
+fused float32 forward, $B = 4{,}096$ & 0.43 & 41\% & 50\% & -- & 49\% & 64 \\
+\bottomrule
+\end{tabularx}
+\textit{Table 5.} Issue slots busy, L2 and DRAM throughput (percent of peak), achieved occupancy and
+registers per thread. The L2 hit rate is 88--95\% for all training kernels.
+\end{table}
+
+The limiter of each kernel:
+\begin{itemize}
+\item \term{Forward, reference configuration: latency, from occupancy.} The instantiation that applies the
+  affine multiplier to each row uses 76 registers, so a 512-thread block needs 38{,}912 registers and only one
+  block fits per SM (25\% occupancy). Warps wait on L1/L2 loads (long-scoreboard stalls, 5.9 cycles per issued
+  instruction, the largest stall), and neither the issue slots (33\%) nor L2 (27\%) are busy. The plain
+  instantiation uses 64 registers and runs two blocks per SM; its forward kernel takes 1.41\,ms against 2.32.
+  On the RTX 5090 the fold costs only 0.07\,ms. Capping the registers of that instantiation at 64 on sm\_90
+  (two blocks of 512 threads per SM), or reading a precomputed effective table there, would likely recover
+  most of the 0.9\,ms; this was not tried for this report (kernel code unchanged).
+\item \term{Forward, plain: L2.} 55\% of L2 throughput with 50\% occupancy, long-scoreboard stalls dominant.
+\item \term{Backward: instruction issue.} 71--73\% of the issue slots (IPC about 3), then L2 (56--64\%). The
+  instructions are the 16-lane all-pairs ranking and the reductions of the gradients.
+\item \term{Deployed int8 forward: instruction issue.} Unpacking and scaling the int8 values takes 1.66$\times$
+  the instructions of the float32 read (ALU pipe 49\%), so the 4$\times$ fewer bytes buy nothing on the H100
+  (0.399 against 0.391\,ms at $B = 4{,}096$), while on the RTX 5090, with more SMs at higher clocks, the int8 read
+  is 1.6$\times$ faster than float32.
+\end{itemize}
+
+% ======================================================================================================
+\section{Where each cartridge wins}\label{sec:wins}
+
+\begin{itemize}
+\item \term{Training step: confidence}, 1.9$\times$ on the H100 and 1.7$\times$ on the RTX 5090 at the same
+  geometry (3.84 against 7.33\,ms and 3.33 against 5.78 at $B = 16{,}384$). The difference is the backward: the
+  confidence cartridge scatters a gradient into $n = 2$ cells per table, the ladder into every positive step
+  (about 5 per table, also with $\tau$, because the gradient is straight-through).
+\item \term{Against the research kernel: ladder}, 1.85$\times$ per step on the H100 (13.57 to 7.33\,ms) and
+  1.46$\times$ on the RTX 5090 (8.47 to 5.78), with less than half its peak memory.
+\item \term{Peak memory: ladder} (248 against 504\,MiB at $B = 16{,}384$). The confidence cartridge's global
+  probes run as an $[B, 8, 384]$ copy of the input and of its gradient; with per-head probes it needs 144\,MiB.
+\item \term{Quantised training: the ladder's straight-through quantisation is free} (the forward reads a 1-byte
+  copy of the table with the multiplier already applied; on the H100 it is even faster than float32, which pays
+for the fold's registers).
+  The confidence p2\_int8 straight-through step is 5\% faster than its float32 step on the H100 and 15\%
+  slower on the RTX 5090.
+\item \term{Batch inference ($B = 4{,}096$):} the deployed confidence int8 cartridge with $n = 1$ is fastest on
+  both GPUs (0.161 / 0.096\,ms, 48 bytes per (sample, table)); the ladder's int8 + $\tau = 0.33$ (80 bytes) and
+  the confidence int8 with $n = 2$ (96 bytes) are within 15\%. Time follows the bytes read, so the ladder's lever is
+  $\tau$ and the confidence cartridge's is $n$.
+\item \term{Small batches ($B = 1, 64$): ladder deployed} (0.014--0.019\,ms on the H100, 0.008--0.010 on the
+  RTX 5090, against 0.026--0.038 and 0.013--0.024 for the confidence cartridge). Both are launch-bound; the
+  ladder's deployment is one kernel per call.
+\item \term{Size:} at $k = 10$ both hold 25.2\,M values (96\,MiB float32). Deployed, the ladder is 24.1\,MiB in
+  int8 and 12.1\,MiB in int4; the confidence cartridge deploys in int8 only up to $k = 8$.
+\end{itemize}
+
+% ======================================================================================================
+\section{What limits further gains}\label{sec:limits}
+
+\begin{itemize}
+\item \term{Forward on the RTX 5090: L2 bandwidth.} The row reads run at the L2 ceiling for random rows; only
+  fewer bytes help ($\tau$, int8 / int4 tables, bfloat16 latent tables) or more L1 hits.
+\item \term{Forward on the H100: occupancy of the affine variant} (above), then L2 as on the RTX 5090. The
+  per-row cost is 1.9$\times$ the RTX 5090's (0.32 against 0.17\,ms per row).
+\item \term{Backward: ranking and the gradient scatter.} The backward is issue-bound on the 16-lane all-pairs
+  ranking and the vector reductions (6.4\,GB of reductions per step at $B = 16{,}384$). Shared-memory float atomics
+  are a compare-and-swap loop on sm\_90, and a per-block sort by cell did not amortise. The next steps would be the
+  forward's sorting network in the backward and a tensor-core formulation of the per-table product of the one-hot
+  step matrix with the output gradient.
+\item \term{Deployed int8 on the H100: instruction issue} in the unpack and scale; a read that converts four
+  int8 values with fewer instructions would let the 4$\times$ smaller table pay off there too.
+\item \term{Small batches} are launch-bound (15--40\,$\mu$s per call); CUDA graphs would remove the Python and
+  launch overhead.
+\end{itemize}
+
+\textbf{Reproducing.} With a CUDA toolkit matching torch's CUDA version:
+\code{PYTHONPATH=src python -m spiky.lutorch\_ex.benchmarks.bench\_ladder --out ladder\_bench} (about 5 minutes,
+plus about 3 minutes of extension builds on the first call). The H100 outputs, the $\tau$ sweep and the
+side-by-side data of this report are in \code{src/spiky/lutorch\_ex/benchmarks/results\_ladder\_2026-12-12/}.
+Correctness: the ladder tests (\code{pytest src/spiky/lutorch\_ex/tests -k "ladder or thread\_index"}) pass on
+sm\_90: 408 passed, none skipped, including the comparison with the research implementation.
+
+\end{document}
