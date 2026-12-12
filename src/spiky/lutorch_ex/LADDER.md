@@ -537,7 +537,8 @@ Files: `benchmarks/results_ladder_2026-12-12_h100/` (this run, 4504cf19) holds `
 / `.log` and the repeat's `.json` / `.log`, the tau sweep (`tau_sweep.py`, `tau_sweep_h100{,_repeat}.json` / `.log`),
 the prune_frac sweep (`frac_sweep.py`, `frac_sweep_h100{,_repeat}.json` / `.log`), the `bench_ladder_frac` logs and
 the test log; `benchmarks/results_ladder_2026-12-12/` holds the 74e42b74 run. The report
-`doc/lutorch_ex/ladder_benchmark_report.pdf` is still built from the 74e42b74 numbers.
+`doc/lutorch_ex/ladder_benchmark_report.pdf` is built from the 4504cf19 runs of both GPUs (tables and figures by
+`doc/lutorch_ex/ladder_report_gen.py`), with a `prune_frac` section.
 
 Tests on sm_90 at 4504cf19: the whole `pytest src/spiky/lutorch_ex/tests -q` with `LUTORCH_EX_LADDER_ORACLE` set, in
 four chunks (the ladder files and the thread-index lint, the other files but `test_fused_vs_reference.py`, and that
