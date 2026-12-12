@@ -30,6 +30,13 @@ Options, each the identity when off (all of them compose):
   step, to the highest kept step; a table with no kept step reads nothing. The backward is the gradient of the
   unpruned read (straight-through), unread rows included. With the shift option the pruned weights are quantised
   after the merge.
+* **Table-level read cut** ``p`` (:func:`prune_frac_kept`, forward only; the alternative to ``tau``, the two are
+  mutually exclusive): in each table of each sample, of its ``n`` active steps (``w > 0``) the
+  ``c = floor(p * n + 0.5)`` smallest are not read (``p * n + 0.5`` in float32, IEEE, no fused multiply-add; ties of
+  equal weights by rank: the lower rank is cut first). The threshold is thus local to the ladder (the ``c``-th
+  smallest step weight of that table for that token). The cut steps' weight moves by the same b2 rule as ``tau``
+  (to the nearest kept step of higher rank, above the highest kept step to the highest kept step), and the backward
+  is again the straight-through gradient of the unpruned read. With the shift option the weights are quantised after the merge.
 * **Table dropout**: whole tables, kept ones scaled by ``1 / (1 - p)`` (see ``ManifestoLUT._table_dropout_mask``).
 """
 from __future__ import annotations
@@ -71,8 +78,55 @@ def prune_b2(w: torch.Tensor, tau: float) -> torch.Tensor:
     ``tau <= 0`` returns ``w`` unchanged."""
     if tau <= 0:
         return w
+    return merge_b2(w, (w > 0) & (w >= tau))
+
+
+def frac_cut_count(n: torch.Tensor, p: float) -> torch.Tensor:
+    """The number of steps the table-level cut removes from a table with ``n`` active steps: ``floor(p * n + 0.5)``,
+    evaluated in float32 exactly as the CUDA kernel does (``__fmul_rn`` then ``__fadd_rn``)."""
+    pf = torch.tensor(p, dtype=torch.float32, device=n.device)
+    return torch.floor(pf * n.to(torch.float32) + torch.tensor(0.5, dtype=torch.float32, device=n.device)).to(torch.int64)
+
+
+@torch.no_grad()
+def prune_frac_kept(w: torch.Tensor, p: float) -> torch.Tensor:
+    """The steps the table-level cut keeps, bool ``[..., k]`` (``w [..., k]`` ascending-margin order): the active
+    steps (``w > 0``) whose place in the ascending (weight, rank) order of the table's active steps is ``>= c``,
+    ``c = frac_cut_count(n, p)``. ``p <= 0`` keeps every active step."""
+    pos = w > 0
+    if p <= 0:
+        return pos
     k = w.shape[-1]
-    kept = (w > 0) & (w >= tau)
+    n = pos.sum(-1)
+    c = frac_cut_count(n, p)
+    wi, wj = w.unsqueeze(-1), w.unsqueeze(-2)                       # [..., i, j]
+    idx = torch.arange(k, device=w.device)
+    before = (wj < wi) | ((wj == wi) & (idx.view(1, k) < idx.view(k, 1)))
+    place = (before & pos.unsqueeze(-2)).sum(-1)                    # active steps ordered before step i
+    return pos & (place >= c.unsqueeze(-1))
+
+
+@torch.no_grad()
+def prune_frac(w: torch.Tensor, p: float) -> torch.Tensor:
+    """The table-level read cut (forward weights): see the module docstring. ``p <= 0`` returns ``w`` unchanged."""
+    if p <= 0:
+        return w
+    return merge_b2(w, prune_frac_kept(w, p))
+
+
+@torch.no_grad()
+def prune_steps(w: torch.Tensor, tau: float = 0.0, frac: float = 0.0) -> torch.Tensor:
+    """The forward's pruned step weights: ``tau`` (threshold) or ``frac`` (table-level cut), at most one of them."""
+    if tau > 0 and frac > 0:
+        raise ValueError("prune_tau and prune_frac are mutually exclusive (both > 0)")
+    return prune_frac(w, frac) if frac > 0 else prune_b2(w, tau)
+
+
+@torch.no_grad()
+def merge_b2(w: torch.Tensor, kept: torch.Tensor) -> torch.Tensor:
+    """The b2 merge: the steps not in ``kept`` are not read, their weight moves to the nearest kept step of higher
+    rank, above the highest kept step to the highest kept step; no kept step: nothing is read."""
+    k = w.shape[-1]
     out = torch.zeros_like(w)
     pend = torch.zeros_like(w[..., 0])
     last = torch.full(w.shape[:-1], -1, dtype=torch.long, device=w.device)
@@ -140,11 +194,13 @@ def fake_quant_tables(v: torch.Tensor, bits: int, gran: str) -> torch.Tensor:
 
 
 def ladder_read(u: torch.Tensor, W: torch.Tensor, *, keep: Optional[torch.Tensor] = None, tau: float = 0.0,
-                shift: Optional[Tuple[int, int]] = None, index_dtype: torch.dtype = torch.int64) -> torch.Tensor:
+                shift: Optional[Tuple[int, int]] = None, index_dtype: torch.dtype = torch.int64,
+                frac: float = 0.0) -> torch.Tensor:
     """The reference read: ``u [B, G, tph, k]`` margins, ``W [G, tph, 2**k, d_out]`` effective (already quantised)
     tables, ``keep [B, G, tph]`` the table-dropout factor (0 or ``1/(1-p)``) or None, ``tau`` the step threshold,
-    ``shift = (levels, exp_max)`` or None. Returns ``[B, G, d_out]``. One ``embedding_bag`` of ``k`` rows per table
-    (two when ``tau > 0``: the pruned read gives the value, the unpruned read the gradient)."""
+    ``shift = (levels, exp_max)`` or None, ``frac`` the table-level cut. Returns ``[B, G, d_out]``. One
+    ``embedding_bag`` of ``k`` rows per table (two when pruned: the pruned read gives the value, the unpruned read
+    the gradient)."""
     B, G, tph, k = u.shape
     K, d_out = W.shape[2], W.shape[3]
     cells, w = ladder_steps(u)
@@ -155,8 +211,8 @@ def ladder_read(u: torch.Tensor, W: torch.Tensor, *, keep: Optional[torch.Tensor
     idx = (cells + base).to(index_dtype).reshape(B * G, tph * k)
     W2 = W.reshape(-1, d_out)
     y = F.embedding_bag(idx, W2, per_sample_weights=wr.reshape(B * G, tph * k).to(W.dtype), mode="sum")
-    if tau > 0:
-        wp = prune_b2(w.detach(), tau)
+    if tau > 0 or frac > 0:
+        wp = prune_steps(w.detach(), tau, frac)
         if shift is not None:
             wp = shift_po2(wp, *shift)
         if keep is not None:
@@ -168,12 +224,12 @@ def ladder_read(u: torch.Tensor, W: torch.Tensor, *, keep: Optional[torch.Tensor
 
 
 @torch.no_grad()
-def step_counts(u: torch.Tensor, tau: float = 0.0, shift: Optional[Tuple[int, int]] = None):
+def step_counts(u: torch.Tensor, tau: float = 0.0, shift: Optional[Tuple[int, int]] = None, frac: float = 0.0):
     """``(active, read)`` per table, ``[B, G, tph]`` float: the steps with ``w > 0`` (rows the unpruned forward reads)
     and the steps the forward actually reads (after the threshold and the power-of-two rounding, which can zero a
     small step)."""
     _, w = ladder_steps(u)
-    wr = prune_b2(w, tau)
+    wr = prune_steps(w, tau, frac)
     if shift is not None:
         wr = shift_po2(wr, *shift)
     return (w > 0).sum(-1).float(), (wr > 0).sum(-1).float()

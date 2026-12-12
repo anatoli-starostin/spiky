@@ -61,7 +61,7 @@ struct LP {
     const void* z; const int32_t* fa; const int32_t* fb;         // z [B, D]; flat probe coordinates [G*tph*nap]
     const void* W;                                                // the table the read uses [G*tph*K, d_out]
     const uint8_t* keep; float keep_scale;                        // [B, G, tph] or null
-    float tau; int shift_on, shift_lo, shift_hi;
+    float tau, frac; int shift_on, shift_lo, shift_hi;            // frac: the table-level cut (0 = off)
     const float* bias;                                            // [G, d_out] or null
     int B, G, D, tph, nap, d_out;
 };
@@ -188,9 +188,12 @@ __device__ __forceinline__ float po2_bits(float w, float zero_below, int lo, int
 // network), step i = sorted position i: cell[i] = the probe bits of positions >= i (suffix OR), weight
 // w[i] = v_i - v_(i-1); then the threshold (b2 merge: a kept step's weight telescopes to v_i - v_(previous kept),
 // the highest kept step's to v_max - v_(previous kept)), the power-of-two rounding and the dropout / validity scale ks.
+// The table-level cut frac (instead of tau): of the n active steps (w > 0) the c = floor(frac * n + 0.5) smallest are
+// not kept; a step's place = the active steps ordered before it by (weight, rank) -- NM * (NM - 1) register compares,
+// skipped when c = 0 -- and it is kept when its place is >= c. Same b2 merge.
 // Returns the number of steps to read (w != 0).
 template <int NM>
-__device__ __forceinline__ int table_steps(const float (&u)[NM], int nap, float tau, int shift_on, float zero_below,
+__device__ __forceinline__ int table_steps(const float (&u)[NM], int nap, float tau, float frac, int shift_on, float zero_below,
                                            int lo, int hi, float ks, unsigned (&cell)[NM], float (&w)[NM]) {
     float v[NM];
 #pragma unroll
@@ -200,11 +203,28 @@ __device__ __forceinline__ int table_steps(const float (&u)[NM], int nap, float 
     for (int i = NM - 2; i >= 0; --i) cell[i] |= cell[i + 1];
 #pragma unroll
     for (int i = 0; i < NM; ++i) w[i] = v[i] - (i ? v[i - 1] : 0.f);
-    if (tau > 0.f) {
+    int cut = 0;
+    if (frac > 0.f) {
+        int na = 0;
+#pragma unroll
+        for (int i = 0; i < NM; ++i) na += w[i] > 0.f ? 1 : 0;
+        cut = (int)floorf(__fadd_rn(__fmul_rn(frac, (float)na), 0.5f));
+    }
+    if (tau > 0.f || cut > 0) {
         bool kept[NM], top[NM];
         bool seen = false;
 #pragma unroll
-        for (int i = NM - 1; i >= 0; --i) { kept[i] = w[i] > 0.f && w[i] >= tau; top[i] = kept[i] && !seen; seen = seen || kept[i]; }
+        for (int i = 0; i < NM; ++i) {
+            int place = 0;
+            if (cut > 0) {
+#pragma unroll
+                for (int j = 0; j < NM; ++j)
+                    if (j != i) place += (w[j] > 0.f && (j < i ? w[j] <= w[i] : w[j] < w[i])) ? 1 : 0;
+            }
+            kept[i] = w[i] > 0.f && w[i] >= tau && place >= cut;
+        }
+#pragma unroll
+        for (int i = NM - 1; i >= 0; --i) { top[i] = kept[i] && !seen; seen = seen || kept[i]; }
         float mk = 0.f;
 #pragma unroll
         for (int i = 0; i < NM; ++i) {
@@ -317,7 +337,7 @@ __global__ void __launch_bounds__(512) fwd_kernel(LP p, FG f, RD rd, float* __re
                     if (p.fb) u[j] -= ldf(zr + __ldg(p.fb + (size_t)gt * nap + j));
                 }
             }
-            if (ks != 0.f) cnt = table_steps<NM>(u, nap, p.tau, p.shift_on, zero_below, p.shift_lo, p.shift_hi, ks, cell, w);
+            if (ks != 0.f) cnt = table_steps<NM>(u, nap, p.tau, p.frac, p.shift_on, zero_below, p.shift_lo, p.shift_hi, ks, cell, w);
         }
         // segmented (per sample) exclusive scan of the counts: warp scan, then the warps' totals
         const int seg = s * tcn;
@@ -845,7 +865,7 @@ void split_reduce(const torch::Tensor& part, const float* bias, torch::Tensor& o
 
 // Training forward on the table the read uses (latent or effective). Returns out [B, G, d_out] float32.
 torch::Tensor ladder_fwd(torch::Tensor z, torch::Tensor fa, c10::optional<torch::Tensor> fb, torch::Tensor W,
-                         c10::optional<torch::Tensor> fold_aff, c10::optional<torch::Tensor> keep, double keep_scale, double tau, int64_t shift_levels,
+                         c10::optional<torch::Tensor> fold_aff, c10::optional<torch::Tensor> keep, double keep_scale, double tau, double frac, int64_t shift_levels,
                          int64_t shift_exp_max, c10::optional<torch::Tensor> bias, int64_t G, int64_t tph, int64_t nap,
                          int64_t threads, int64_t split, int64_t samples) {
     const c10::cuda::CUDAGuard guard(z.device());
@@ -855,7 +875,7 @@ torch::Tensor ladder_fwd(torch::Tensor z, torch::Tensor fa, c10::optional<torch:
     p.W = W.data_ptr(); p.d_out = W.size(1);
     TORCH_CHECK(p.d_out >= 1 && p.d_out <= 256, "d_out in [1, 256]");
     if (keep.has_value()) { TORCH_CHECK(keep->scalar_type() == torch::kBool && keep->is_contiguous(), "keep bool"); p.keep = reinterpret_cast<const uint8_t*>(keep->data_ptr()); }
-    p.keep_scale = (float)keep_scale; p.tau = (float)tau;
+    p.keep_scale = (float)keep_scale; p.tau = (float)tau; p.frac = (float)frac;
     set_shift(p, shift_levels, shift_exp_max);
     if (bias.has_value()) { TORCH_CHECK(bias->scalar_type() == torch::kFloat32 && bias->is_contiguous(), "bias float32"); p.bias = bias->data_ptr<float>(); }
     const int vec = p.d_out % 4 == 0 ? 4 : 1;
@@ -894,7 +914,7 @@ torch::Tensor ladder_fwd(torch::Tensor z, torch::Tensor fa, c10::optional<torch:
 // quantised effective table, with keep flags). Returns [B, G, d_out] float32.
 torch::Tensor ladder_deploy_fwd(torch::Tensor z, torch::Tensor fa, c10::optional<torch::Tensor> fb, torch::Tensor qtab,
                                 torch::Tensor scale, int64_t bits, int64_t row, c10::optional<torch::Tensor> bias,
-                                c10::optional<torch::Tensor> keep, double keep_scale, double tau, int64_t shift_levels, int64_t shift_exp_max, int64_t G, int64_t tph,
+                                c10::optional<torch::Tensor> keep, double keep_scale, double tau, double frac, int64_t shift_levels, int64_t shift_exp_max, int64_t G, int64_t tph,
                                 int64_t nap, int64_t d_out, int64_t threads, int64_t split, int64_t samples) {
     const c10::cuda::CUDAGuard guard(z.device());
     LP p = make_lp(z, fa, fb, nap, G, tph);
@@ -906,7 +926,7 @@ torch::Tensor ladder_deploy_fwd(torch::Tensor z, torch::Tensor fa, c10::optional
     if (bias.has_value()) { TORCH_CHECK(bias->scalar_type() == torch::kFloat32 && bias->is_contiguous(), "bias float32"); p.bias = bias->data_ptr<float>(); }
     if (keep.has_value()) { TORCH_CHECK(keep->scalar_type() == torch::kBool && keep->is_contiguous(), "keep bool"); p.keep = reinterpret_cast<const uint8_t*>(keep->data_ptr()); }
     p.keep_scale = (float)keep_scale;
-    p.tau = (float)tau; p.d_out = (int)d_out;
+    p.tau = (float)tau; p.frac = (float)frac; p.d_out = (int)d_out;
     set_shift(p, shift_levels, shift_exp_max);
     auto out = torch::empty({p.B, G, d_out}, z.options().dtype(torch::kFloat32));
     if (p.B == 0) return out;

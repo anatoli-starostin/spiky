@@ -154,10 +154,10 @@ class FusedLadder(torch.autograd.Function):
         kn = cfg["knobs"]
         if Q is not None:                   # quantised: read the int8 copy, scale per row / (table, channel)
             out = ext.ladder_deploy_fwd(z, fa, fb, Q, S, 8, 1 if cfg["gran"] == "row" else 0, bias, keep,
-                                        cfg["keep_scale"], cfg["tau"], sl, se, G, tph, nap, d_out, kn.fwd_threads,
+                                        cfg["keep_scale"], cfg["tau"], cfg["frac"], sl, se, G, tph, nap, d_out, kn.fwd_threads,
                                         kn.fwd_split, kn.fwd_samples)
         else:
-            out = ext.ladder_fwd(z, fa, fb, R, aff if fold else None, keep, cfg["keep_scale"], cfg["tau"], sl, se,
+            out = ext.ladder_fwd(z, fa, fb, R, aff if fold else None, keep, cfg["keep_scale"], cfg["tau"], cfg["frac"], sl, se,
                                  bias, G, tph, nap, kn.fwd_threads, kn.fwd_split, kn.fwd_samples)
         ctx.save_for_backward(z, weights, aff, fa, fb, keep, R)
         ctx.cfg, ctx.has_bias, ctx.fold = cfg, bias is not None, fold

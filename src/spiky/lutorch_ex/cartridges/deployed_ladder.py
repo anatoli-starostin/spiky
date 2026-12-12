@@ -3,7 +3,7 @@
 
 It holds the effective table (affine multiplier folded in) as real integers -- int8 ``[n_tables, K, d_out]``, or int4
 packed two per byte ``[n_tables, K, d_out / 2]`` (low nibble = even channel) -- with float32 scales per (table,
-channel) or per (table, cell) row, the summed per-table biases, the anchors and the read options (``prune_tau``, the
+channel) or per (table, cell) row, the summed per-table biases, the anchors and the read options (``prune_tau``, ``prune_frac``, the
 power-of-two step weights). No float table is ever allocated.
 
 The read: per table ``sum_i w_i * q[C_i]``, times the scale. With power-of-two step weights the multiply is a shift:
@@ -66,6 +66,7 @@ class DeployedLadderLUT(LadderBase):
         self.quant_gran = meta["quant_gran"]
         self.probe_scope = meta["probe_scope"]
         self.prune_tau = float(meta.get("prune_tau", 0.0))
+        self.prune_frac = float(meta.get("prune_frac", 0.0))
         lv = meta.get("step_shift_levels")
         self.step_shift_levels = None if lv is None else int(lv)
         self.step_shift_exp_max = int(meta.get("step_shift_exp_max", 1))
@@ -115,8 +116,9 @@ class DeployedLadderLUT(LadderBase):
             raise TypeError(f"{type(self).__name__}: on the CPU the input must be torch.float32 or torch.float64, "
                             f"got {x.dtype}")
         u = self.margins(x)
-        y = lm.ladder_read(u, self.dequantised_tables(x.dtype), tau=self.prune_tau, shift=self.shift,
-                           index_dtype=torch.int64)
+        tau, frac = self._prune_args()
+        y = lm.ladder_read(u, self.dequantised_tables(x.dtype), tau=tau, shift=self.shift,
+                           index_dtype=torch.int64, frac=frac)
         if self.table_affine:
             y = y + self.bias.to(y.dtype)
         return self._route(y, x)
@@ -135,9 +137,10 @@ class DeployedLadderLUT(LadderBase):
         z = (z if z.dtype in (torch.float32, torch.bfloat16) else z.float()).contiguous()
         spec, kn = self.spec, self.knobs
         sl, se = self.shift or (0, 0)
+        tau, frac = self._prune_args()
         y = ext.ladder_deploy_fwd(z, self._fa32, self._fb32, self.qtable, self.scale, self.bits,
                                   1 if self.quant_gran == "row" else 0,
-                                  self.bias if self.table_affine else None, None, 1.0, float(self.prune_tau), sl, se,
+                                  self.bias if self.table_affine else None, None, 1.0, tau, frac, sl, se,
                                   spec.n_groups, spec.tph, spec.nap, spec.d_out, kn.deploy_threads,
                                   kn.deploy_split, kn.deploy_samples)
         return self._route(y, x).to(x.dtype)

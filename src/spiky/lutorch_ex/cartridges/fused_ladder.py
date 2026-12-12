@@ -59,8 +59,9 @@ class FusedLadderLUT(LadderBase):
         z = x.reshape(B, -1)
         z = (z if z.dtype in (torch.float32, torch.bfloat16) else z.float()).contiguous()
         spec = self.spec
+        tau, frac = self._prune_args()
         cfg = dict(G=spec.n_groups, tph=spec.tph, nap=spec.nap, d_out=spec.d_out, bits=self.quant_bits or 0,
-                   gran=self.quant_gran, shift=self.shift, tau=float(self.prune_tau),
+                   gran=self.quant_gran, shift=self.shift, tau=tau, frac=frac,
                    keep_scale=1.0 / (1.0 - self.table_dropout_rate), knobs=self.knobs)
         aff = self.aff_mult.float().contiguous() if self.table_affine else None
         bias = self.bias_sum(torch.float32).contiguous() if self.table_affine else None

@@ -16,6 +16,9 @@ routing, table dropout) the ladder's options (the maths is in :mod:`._ladder_mat
 * ``step_shift_levels``: ``None`` or the number of power-of-two levels of the step weights (window top
   ``step_shift_exp_max``, default 1).
 * ``prune_tau``: the step-weight threshold of the forward read (0 = off). A plain attribute: a trainer may ramp it.
+* ``prune_frac``: the table-level read cut ``p`` (0 = off): in each (sample, table) the ``floor(p * n + 0.5)``
+  smallest of its ``n`` active steps are not read (b2 merge, as ``tau``). A plain attribute as well; mutually
+  exclusive with ``prune_tau`` (a forward with both > 0 raises).
 
 All of them are the identity when off: the default is the plain ladder.
 """
@@ -37,13 +40,14 @@ TABLE_QUANTS = (None, "int8", "int4")
 class LadderBase(ManifestoLUT):
     """Ladder cartridge state; see the module docstring. Args beyond :class:`ManifestoLUT`'s (``seed``,
     ``weight_init_std``, ``table_dropout_rate``, ``index_dtype``): ``probe_scope``, ``table_affine``,
-    ``table_quant``, ``quant_gran``, ``step_shift_levels``, ``step_shift_exp_max``, ``prune_tau``."""
+    ``table_quant``, ``quant_gran``, ``step_shift_levels``, ``step_shift_exp_max``, ``prune_tau``, ``prune_frac``."""
 
     _HAS_UNCERTAINTY_FUNC = False
 
     def __init__(self, spec, *, probe_scope: str = "head", table_affine: bool = False,
                  table_quant: Optional[str] = None, quant_gran: str = "tablecol",
                  step_shift_levels: Optional[int] = None, step_shift_exp_max: int = 1, prune_tau: float = 0.0,
+                 prune_frac: float = 0.0,
                  **kw):
         super().__init__(spec, **kw)
         if probe_scope not in PROBE_SCOPES:
@@ -62,6 +66,8 @@ class LadderBase(ManifestoLUT):
         self.step_shift_levels = None if step_shift_levels is None else int(step_shift_levels)
         self.step_shift_exp_max = int(step_shift_exp_max)
         self.prune_tau = float(prune_tau)
+        self.prune_frac = float(prune_frac)
+        self._prune_args()
         G, tph, nap, d_in = spec.n_groups, spec.tph, spec.nap, spec.d_in
         if probe_scope == "global":
             a, b = global_even_coverage(spec.h_in * d_in, G, tph, nap, pairs=not self.single, seed=kw.get("seed", 0))
@@ -95,6 +101,15 @@ class LadderBase(ManifestoLUT):
     def quant_bits(self) -> Optional[int]:
         return None if self.table_quant is None else int(self.table_quant[3:])
 
+    def _prune_args(self):
+        """``(tau, frac)`` of the forward read, checked (at most one of them > 0, ``frac < 1``)."""
+        tau, frac = float(self.prune_tau), float(getattr(self, "prune_frac", 0.0))
+        if tau > 0 and frac > 0:
+            raise ValueError(f"{type(self).__name__}: prune_tau ({tau}) and prune_frac ({frac}) are mutually exclusive")
+        if not frac < 1.0:
+            raise ValueError(f"{type(self).__name__}: prune_frac must be < 1, got {frac}")
+        return tau, frac
+
     @property
     def shift(self):
         """``(levels, exp_max)`` of the power-of-two step weights, or None."""
@@ -102,7 +117,7 @@ class LadderBase(ManifestoLUT):
 
     def extra_repr(self) -> str:
         return (f"probe_scope={self.probe_scope!r}, table_affine={self.table_affine}, table_quant={self.table_quant!r}"
-                f", quant_gran={self.quant_gran!r}, shift={self.shift}, prune_tau={self.prune_tau}"
+                f", quant_gran={self.quant_gran!r}, shift={self.shift}, prune_tau={self.prune_tau}, prune_frac={self.prune_frac}"
                 f", table_dropout_rate={self.table_dropout_rate}")
 
     # -- the reference pieces shared by every ladder class -----------------------------------------------------------
@@ -133,10 +148,12 @@ class LadderBase(ManifestoLUT):
     @torch.no_grad()
     def read_stats(self, x: torch.Tensor) -> dict:
         """Per (sample, table) means over ``x``: ``active`` (steps with weight > 0, the rows the plain ladder reads),
-        ``read`` (the rows this cartridge's forward reads: after ``prune_tau`` and the power-of-two rounding) and
+        ``read`` (the rows this cartridge's forward reads: after ``prune_tau`` / ``prune_frac`` and the power-of-two
+        rounding) and
         ``positive`` (probes with a positive margin, the rows the backward reads)."""
         u = self.margins(x.float() if x.dtype != torch.float64 else x)
-        act, rd = lm.step_counts(u, self.prune_tau, self.shift)
+        tau, frac = self._prune_args()
+        act, rd = lm.step_counts(u, tau, self.shift, frac=frac)
         return dict(active=act.mean().item(), read=rd.mean().item(), positive=(u > 0).float().sum(-1).mean().item())
 
     @torch.no_grad()
@@ -146,7 +163,7 @@ class LadderBase(ManifestoLUT):
         if self.step_shift_levels is None:
             raise ValueError("calibrate_step_shift needs step_shift_levels")
         _, w = lm.ladder_steps(self.margins(x.float()))
-        w = lm.prune_b2(w, self.prune_tau)
+        w = lm.prune_steps(w, *self._prune_args())
         w = w[w > 0]
         errs = {t: ((lm.shift_po2(w, self.step_shift_levels, t) - w) ** 2).sum().item() for t in candidates}
         self.step_shift_exp_max = int(min(errs, key=errs.get))
@@ -198,7 +215,7 @@ class LadderBase(ManifestoLUT):
             "tensors": tensors,
             "meta": {
                 "cartridge": type(self).__name__, "bits": bits, "quant_gran": self.quant_gran,
-                "probe_scope": self.probe_scope, "prune_tau": self.prune_tau,
+                "probe_scope": self.probe_scope, "prune_tau": self.prune_tau, "prune_frac": self.prune_frac,
                 "step_shift_levels": self.step_shift_levels, "step_shift_exp_max": self.step_shift_exp_max,
                 "spec": {"h_in": self.spec.h_in, "h_out": self.spec.h_out, "tph": self.spec.tph,
                          "nap": self.spec.nap, "d_in": self.spec.d_in, "d_out": self.spec.d_out,

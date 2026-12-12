@@ -3,7 +3,8 @@
 Per table: P = the probes with a positive margin; while P is not empty: read the cell whose bits are P times the
 smallest margin in P, subtract that margin from every margin in P, drop the probes that reached zero. With a step
 threshold ``tau`` (variant b2), the steps are collected first (ascending margin) and pruned / merged as documented in
-``_ladder_math``; with ``shift = (levels, exp_max)`` each read weight is rounded to a power of two (log rounding)."""
+``_ladder_math`` (the table-level cut ``frac``: the ``floor(frac * n + 0.5)`` smallest of the ``n`` steps, ties by
+rank); with ``shift = (levels, exp_max)`` each read weight is rounded to a power of two (log rounding)."""
 from __future__ import annotations
 
 import math
@@ -39,10 +40,24 @@ def table_steps(u):
     return steps
 
 
-def prune(steps, tau):
+def frac_cut(n: int, p: float) -> int:
+    """floor(p * n + 0.5) in float32 (the kernels' rounding)."""
+    f32 = lambda v: torch.tensor(v, dtype=torch.float32)
+    return int(torch.floor(f32(p) * f32(float(n)) + f32(0.5)).item())
+
+
+def prune(steps, tau, frac=0.0):
+    if frac > 0:                       # table-level cut: the c smallest steps (ties: lower rank first) are not kept
+        c = frac_cut(len(steps), frac)
+        order = sorted(range(len(steps)), key=lambda i: (steps[i][1], i))
+        cut = set(order[:c])
+        return merge(steps, [i not in cut for i in range(len(steps))])
     if tau <= 0:
         return steps
-    kept = [w >= tau for _, w in steps]
+    return merge(steps, [w >= tau for _, w in steps])
+
+
+def merge(steps, kept):
     if not any(kept):
         return []
     out = [[c, w] for c, w in steps]
@@ -59,7 +74,7 @@ def prune(steps, tau):
     return [(c, w) for c, w in out if w > 0]
 
 
-def ladder_naive(u: torch.Tensor, W: torch.Tensor, tau: float = 0.0, shift=None) -> torch.Tensor:
+def ladder_naive(u: torch.Tensor, W: torch.Tensor, tau: float = 0.0, shift=None, frac: float = 0.0) -> torch.Tensor:
     """u [B, G, tph, k], W [G, tph, 2**k, d_out] -> [B, G, d_out] (float64)."""
     B, G, tph, k = u.shape
     out = torch.zeros(B, G, W.shape[-1], dtype=torch.float64)
@@ -67,7 +82,7 @@ def ladder_naive(u: torch.Tensor, W: torch.Tensor, tau: float = 0.0, shift=None)
     for b in range(B):
         for g in range(G):
             for t in range(tph):
-                for cell, w in prune(table_steps(u[b, g, t].tolist()), tau):
+                for cell, w in prune(table_steps(u[b, g, t].tolist()), tau, frac):
                     if shift is not None:
                         w = po2(w, *shift)
                     out[b, g] += w * Wd[g, t, cell]

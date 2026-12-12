@@ -47,7 +47,8 @@ CASES = list(itertools.product(
     ["single", "pairs"], ["head", "global"], [dict(table_quant="int8"), dict(table_quant="int4"),
                                              dict(table_quant="int4", quant_gran="row"), dict()],
     [dict(), dict(table_affine=True), dict(step_shift_levels=8), dict(prune_tau=0.3),
-     dict(table_affine=True, step_shift_levels=6, step_shift_exp_max=2, prune_tau=0.25)]))
+     dict(table_affine=True, step_shift_levels=6, step_shift_exp_max=2, prune_tau=0.25), dict(prune_frac=0.4),
+     dict(table_affine=True, step_shift_levels=8, prune_frac=0.4)]))
 
 
 @pytest.mark.parametrize("mode,scope,q,opts", CASES)
@@ -82,13 +83,14 @@ def test_deployed_cuda_kernel(mode, scope, q, opts, xdt):
 
 
 @pytest.mark.parametrize("B", [1, 64, 4096])
-def test_deployed_cuda_batch_sizes(B):
+@pytest.mark.parametrize("prune", [dict(prune_tau=0.2), dict(prune_frac=0.4)], ids=["tau", "frac"])
+def test_deployed_cuda_batch_sizes(B, prune):
     """The inference batch sizes of the benchmark (split launches at small B) on the champion-like geometry."""
     require_cuda()
     require_extension(fl.EXT.get() is not None, fl.EXT.name)
     spec = LUTSpec(h_in=8, h_out=8, tph=64, nap=10, d_in=48, d_out=48, anchor_mode="single")
     c = LadderLUT(spec, seed=1000, probe_scope="global", table_affine=True, table_quant="int4",
-                  step_shift_levels=8, prune_tau=0.2, weight_init_std=0.05).eval()
+                  step_shift_levels=8, weight_init_std=0.05, **prune).eval()
     with torch.no_grad():
         c.aff_mult.uniform_(0.5, 1.5)
     payload = c.to_deployment()

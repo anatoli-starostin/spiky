@@ -42,8 +42,9 @@ class LadderLUT(ReferenceForward, LadderBase):
         if dt == torch.int32 and self._index_dtype_auto and \
                 B * self.spec.n_groups * self.spec.tph * self.spec.nap > torch.iinfo(torch.int32).max:
             dt = torch.int64
-        y = lm.ladder_read(u, self.effective_tables(), keep=keep, tau=self.prune_tau, shift=self.shift,
-                           index_dtype=dt)
+        tau, frac = self._prune_args()
+        y = lm.ladder_read(u, self.effective_tables(), keep=keep, tau=tau, shift=self.shift,
+                           index_dtype=dt, frac=frac)
         if self.table_affine:
             y = y + self.bias_sum(y.dtype)
         return self._route(y, x)

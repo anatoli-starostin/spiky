@@ -56,6 +56,7 @@ All classes take a `LUTSpec` positionally and, besides `seed`, `weight_init_std`
 | `step_shift_levels` | `None` | `1..24` power-of-two levels of the step weights |
 | `step_shift_exp_max` | `1` | the top of the exponent window (`calibrate_step_shift(x)` sets it to the least-squares best on a batch) |
 | `prune_tau` | `0.0` | the step-weight threshold; a plain attribute, so a trainer may ramp it (e.g. linearly from 0) |
+| `prune_frac` | `0.0` | the table-level read cut `p` (`< 1`; exclusive with `prune_tau`): in each (sample, table) the `floor(p * n + 0.5)` smallest of its `n` active steps (ties: lower rank first; float32, as the kernel) are not read, their weight merged by the b2 rule of `tau`; straight-through backward. A plain attribute (ramp it). See "Table-level cut" below. |
 | `knobs` | `None` | `FusedLadderLUT` / `DeployedLadderLUT` only: `LadderKnobs` launch configuration (`LUTORCH_EX_LADDER_CUDA_*`) |
 
 The `state_dict` keys are `weights`, `anchor_a` (`anchor_b` for pairs), `powers`, `in_head`, `out_head` and, with the
@@ -514,6 +515,28 @@ resident at a time; ncu: L2 hit rate 94%, DRAM throughput 7%).
   accuracy).
 * **Small batches** (B = 1, 64) are launch-bound (~20-30 us: one prep-free kernel per call); CUDA graphs would remove
   the Python and launch overhead.
+
+### Table-level cut (`prune_frac`), RTX 5090
+
+The threshold is local to each ladder: in the forward kernel, after the sorting network, each thread counts its
+table's active steps `n`, sets `c = floor(p * n + 0.5)` (`__fmul_rn`, `__fadd_rn`) and, only when `c > 0`, gives each
+step its place among the active steps by (weight, rank) with `NM * (NM - 1)` register compares; steps with place
+`< c` are not kept (b2 merge, then the shift rounding) and make no items, so they are not read. The backward is
+unchanged. Rounding at nap 10: `c(n) = 0,0,1,1,2,2,2,3,3,4,4` for `n = 0..10` (`p = 0.4`); on random champion-shape
+inputs (n about 5) the cut is 40.1% of the active steps.
+
+Forward cost at the champion shape (8 x 64 tables, nap 10, d_out 48, global singles, affine, int8, shift 8;
+`python -m spiky.lutorch_ex.benchmarks.bench_ladder_frac`), `prune_frac = 0.4` against a `prune_tau` (0.153)
+matched to the same 3.00 reads/table and the unpruned ladder (4.87 reads/table):
+
+| B | train fwd plain / tau / frac (ms) | deploy fwd plain / tau / frac (ms) | frac vs matched tau |
+| --- | --- | --- | --- |
+| 4096 | 0.518 / 0.471 / 0.486 | 0.218 / 0.176 / 0.189 | +3.1% / +7.6% |
+| 16384 | 1.158 / 0.977 / 1.040 | 0.883 / 0.696 / 0.749 | +6.4% / +7.5% |
+| 24576 | 1.609 / 1.347 / 1.412 | 1.354 / 1.058 / 1.142 | +4.8% / +7.9% |
+
+The selection costs 5-8% of the forward against a global threshold with the same reads, and the cut forward stays
+10-15% faster than the unpruned one. At B = 1 / 64 (latency bound) the deploy read takes 9.8 / 9.7 us vs 9.1 / 9.0.
 
 ## Limits and what is left
 

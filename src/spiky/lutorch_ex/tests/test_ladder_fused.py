@@ -80,7 +80,8 @@ OPTIONS = [dict(), dict(table_affine=True), dict(table_quant="int8"), dict(table
            dict(table_quant="int8", table_affine=True), dict(step_shift_levels=8), dict(prune_tau=0.3),
            dict(table_dropout_rate=0.3),
            dict(table_affine=True, table_quant="int4", step_shift_levels=4, step_shift_exp_max=0, prune_tau=0.3,
-                table_dropout_rate=0.2)]
+                table_dropout_rate=0.2), dict(prune_frac=0.4),
+           dict(table_affine=True, table_quant="int8", step_shift_levels=8, prune_frac=0.4, table_dropout_rate=0.2)]
 
 
 @pytest.mark.parametrize("mode,scope", [("single", "head"), ("pairs", "head"), ("single", "global"),
@@ -94,7 +95,8 @@ def test_fused_matches_reference_options(mode, scope, opts):
 
 
 @pytest.mark.parametrize("kind", ["ties", "all_neg", "all_pos", "zeros"])
-@pytest.mark.parametrize("opts", [dict(), dict(prune_tau=0.4, step_shift_levels=8)])
+@pytest.mark.parametrize("opts", [dict(), dict(prune_tau=0.4, step_shift_levels=8), dict(prune_frac=0.4),
+                                  dict(prune_frac=0.25, step_shift_levels=8), dict(prune_frac=0.9)])
 def test_fused_edge_cases(kind, opts):
     r, f = _pair(dict(SMALL, anchor_mode="single"), table_affine=True, **opts)
     g = torch.Generator(device=DEV).manual_seed(3)
@@ -107,6 +109,42 @@ def test_fused_edge_cases(kind, opts):
     else:
         x = torch.zeros(48, 2, 16, device=DEV)
     _check(r, f, x)
+
+
+@pytest.mark.parametrize("nap", [1, 2, 3, 4, 6, 10, 12, 16])
+@pytest.mark.parametrize("frac", [0.4, 0.5])
+def test_fused_frac_nap(nap, frac):
+    """The table-level cut at every sorting-network size, on ties (exact equal step weights: the cut order by rank
+    must match the reference) and gaussian inputs; n = 0, 1, 2 active steps occur for small nap."""
+    spec = dict(h_in=2, h_out=2, tph=5, nap=nap, d_in=max(nap, 8), d_out=16, anchor_mode="single")
+    r, f = _pair(spec, table_affine=True, prune_frac=frac)
+    g = torch.Generator(device=DEV).manual_seed(nap)
+    d = max(nap, 8)
+    _check(r, f, torch.randint(-3, 4, (64, 2, d), device=DEV, generator=g).float() * 0.25)
+    _check(r, f, torch.randn(64, 2, d, device=DEV, generator=g))
+    with torch.no_grad():
+        st = f.read_stats(torch.randn(256, 2, d, device=DEV, generator=g))
+    assert st["read"] <= st["active"]
+
+
+def test_fused_frac_zero_is_bitwise_plain():
+    """prune_frac = 0 runs the plain ladder: the forward bitwise equal to a cartridge without it (the gradients up to the
+    order of the backward's float atomics)."""
+    spec = dict(SMALL, anchor_mode="single")
+    _, f0 = _pair(spec, table_affine=True, step_shift_levels=8, seed=4)
+    _, f1 = _pair(spec, table_affine=True, step_shift_levels=8, seed=4, prune_frac=0.0)
+    f1.load_state_dict(f0.state_dict())
+    x = torch.randn(64, 2, 16, device=DEV)
+    x0, x1 = x.clone().requires_grad_(), x.clone().requires_grad_()
+    y0, y1 = f0(x0), f1(x1)
+    assert torch.equal(y0, y1)
+    go = torch.randn_like(y0)
+    y0.backward(go); y1.backward(go)
+    _close(x1.grad, x0.grad, "grad x", 1e-6)                          # the backward's float atomics: not bitwise
+    _close(f1.weights.grad, f0.weights.grad, "grad W", 1e-6)
+    f1.prune_frac = 0.4                                                 # settable: a ramp
+    with torch.no_grad():
+        assert not torch.equal(f0(x), f1(x))
 
 
 def test_tau_prunes_everything():
@@ -168,13 +206,14 @@ def test_fused_table_rounds(knobs):
 
 
 @pytest.mark.parametrize("B", [16384, 24576])
-def test_fused_champion_shape_large_batch(B):
+@pytest.mark.parametrize("prune", [dict(prune_tau=0.05), dict(prune_frac=0.4)], ids=["tau", "frac"])
+def test_fused_champion_shape_large_batch(B, prune):
     """8 heads x 64 tables x nap 10, d_out 48, global single probes, affine, the training batch sizes. The fused class
     runs the whole batch; the reference runs it in chunks of 4096 samples (PyTorch's embedding_bag backward fails on
     the whole batch at 24,576) and its table gradients are summed. No dropout (a chunked reference would draw a
     different mask); test_fused_launch_variants and the option tests cover dropout."""
     spec = dict(h_in=8, h_out=8, tph=64, nap=10, d_in=48, d_out=48, anchor_mode="single")
-    r, f = _pair(spec, seed=1000, probe_scope="global", table_affine=True, prune_tau=0.05)
+    r, f = _pair(spec, seed=1000, probe_scope="global", table_affine=True, **prune)
     x = torch.randn(B, 8, 48, device=DEV)
     go = torch.randn(B, 8, 48, device=DEV)
     xf = x.clone().requires_grad_()

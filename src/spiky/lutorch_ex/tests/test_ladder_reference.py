@@ -306,6 +306,79 @@ def test_unknown_kwarg_and_bad_options():
         LadderLUT(spec, probe_scope="local")
 
 
+# ---------------------------------------------------------------------------------------------- table-level cut
+
+@pytest.mark.parametrize("mode,scope", [("single", "head"), ("pairs", "global")])
+@pytest.mark.parametrize("kind", ["gauss", "ties", "all_neg", "all_pos", "all_equal"])
+@pytest.mark.parametrize("frac,shift", [(0.4, None), (0.25, None), (0.5, None), (0.4, (8, 1)), (0.9, None)])
+def test_frac_reference_matches_loop(mode, scope, kind, frac, shift):
+    c = _cart(mode, scope, prune_frac=frac, step_shift_levels=None if shift is None else shift[0],
+              step_shift_exp_max=1 if shift is None else shift[1])
+    x = _special_inputs(kind, B=16)
+    torch.testing.assert_close(c(x), ladder_naive(c.margins(x), c.weights, 0.0, shift, frac=frac), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("nap", [1, 2, 3, 8])
+def test_frac_reference_matches_loop_nap(nap):
+    c = _cart(spec_kw=dict(nap=nap), prune_frac=0.4)
+    for kind in ("gauss", "ties"):
+        x = _special_inputs(kind, B=32)
+        torch.testing.assert_close(c(x), ladder_naive(c.margins(x), c.weights, frac=0.4), rtol=0, atol=1e-12)
+
+
+def test_frac_counts_and_ties():
+    """n = 0, 1, 2, 5 active steps: c = floor(0.4 n + 0.5) = 0, 0, 1, 2; tied weights cut lower rank first."""
+    w = torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0],        # n 0
+                      [0.0, 0.0, 0.0, 0.0, 0.7],        # n 1 -> nothing cut
+                      [0.0, 0.0, 0.0, 0.3, 0.3],        # n 2 -> rank 3 cut (tie: lower rank first)
+                      [0.2, 0.1, 0.1, 0.5, 0.1]],       # n 5 -> ranks 1, 2 cut (the 0.1 tie, lower ranks)
+                     dtype=torch.float64)
+    kept = lm.prune_frac_kept(w, 0.4)
+    assert kept.tolist() == [[False] * 5, [False, False, False, False, True], [False, False, False, False, True],
+                             [True, False, False, True, True]]
+    wp = lm.prune_frac(w, 0.4)
+    assert torch.equal(wp.sum(-1), w.sum(-1))                       # b2 merge keeps the total weight
+    assert wp[3].tolist() == pytest.approx([0.2, 0.0, 0.0, 0.7, 0.1])
+    assert lm.frac_cut_count(torch.arange(11), 0.4).tolist() == [0, 0, 1, 1, 2, 2, 2, 3, 3, 4, 4]
+
+
+def test_frac_zero_is_no_pruning():
+    c0, c1 = _cart(), _cart(prune_frac=0.0)
+    x = _special_inputs("gauss")
+    assert torch.equal(c0(x), c1(x))
+    c1.prune_frac = 0.4                                             # a settable attribute
+    assert not torch.equal(c0(x), c1(x))
+
+
+def test_frac_gradient_is_the_unpruned_gradient():
+    kw = dict(table_affine=True)
+    c0, c1 = _cart(**kw), _cart(prune_frac=0.4, **kw)
+    with torch.no_grad():
+        c0.aff_mult.normal_(); c0.aff_bias.normal_()
+    c1.load_state_dict(c0.state_dict())
+    x0 = _special_inputs("gauss").requires_grad_()
+    x1 = x0.detach().clone().requires_grad_()
+    go = torch.randn(6, 2, 4, dtype=torch.float64)
+    c0(x0).backward(go); c1(x1).backward(go)
+    torch.testing.assert_close(x0.grad, x1.grad)
+    for a, b in zip(c0.parameters(), c1.parameters()):
+        torch.testing.assert_close(a.grad, b.grad)
+
+
+def test_frac_read_stats_and_exclusive_with_tau():
+    c = _cart(prune_frac=0.4)
+    x = _special_inputs("gauss", B=256)
+    st = c.read_stats(x)
+    assert 0.5 * st["active"] < st["read"] < 0.75 * st["active"]
+    c.prune_tau = 0.1
+    with pytest.raises(ValueError):
+        c(x)
+    with pytest.raises(ValueError):
+        LadderLUT(LUTSpec(**SMALL, anchor_mode="single"), prune_tau=0.1, prune_frac=0.4)
+    with pytest.raises(ValueError):
+        LadderLUT(LUTSpec(**SMALL, anchor_mode="single"), prune_frac=1.0)
+
+
 # ---------------------------------------------------------------------------------------------- the research oracle
 
 ORACLE = os.environ.get("LUTORCH_EX_LADDER_ORACLE")
