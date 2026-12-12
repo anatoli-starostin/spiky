@@ -357,9 +357,98 @@ Where each wins, and why:
   12.1 MiB and int8 24.1 MiB; conf has only int8 and only up to nap 8 (6.1 MiB at pairs nap 8), so a nap 10 conf
   deploys only in float32 (96 MiB).
 
+### H100 (clean GPU), after the forward rewrite, ladder vs research vs confidence
+
+`bench_ladder.py --baseline-dir ... --out ladder_conf_bench_h100` (confidence part on) at 74e42b74 on an H100 80GB
+HBM3 (sm_90, 132 SMs, 50 MiB L2, 3.35 TB/s DRAM; torch 2.9.1+cu130), idle before the run (nvidia-smi: 0%, 0 MiB, no
+compute process; the benchmark printed no busy warning). Same setup as the RTX 5090 tables above; a second run agreed
+within 1%. Training, ms (fwd / bwd / step) and peak MiB, and the step time over the RTX 5090's:
+
+| cartridge | B = 16,384 | peak | B = 24,576 | peak | step H100 / 5090 (16,384 / 24,576) |
+| --- | --- | --- | --- | --- | --- |
+| research (affine, dropout 0.2) | 3.50 / 10.07 / 13.57 | 568 | 5.19 / 14.76 / 19.95 | 756 | 1.60 / 1.63 |
+| ladder plain (no dropout) | 1.41 / 5.02 / 6.42 | 240 | 2.08 / 7.36 / 9.44 | 264 | 1.00 / 0.96 |
+| ladder champion (affine, dropout 0.2) | 2.36 / 4.97 / **7.33** | 248 | 3.49 / 7.35 / **10.85** | 276 | 1.27 / 1.26 |
+| ladder + int8 (STE) | 1.64 / 4.96 / 6.60 | 344 | 2.32 / 7.24 / 9.56 | 372 | 1.16 / 1.16 |
+| ladder + int4 (STE) | 1.64 / 4.96 / 6.60 | 344 | 2.32 / 7.24 / 9.56 | 372 | 1.16 / 1.16 |
+| ladder + tau 0.33 | 1.38 / 4.96 / 6.34 | 248 | 2.02 / 7.36 / 9.38 | 276 | 1.23 / 1.22 |
+| ladder bf16 latent + int8 | 1.62 / 4.88 / 6.49 | 296 | 2.30 / 7.16 / 9.45 | 324 | 1.18 / 1.15 |
+| **conf n=2** (single nap 10, global) | 1.20 / 2.64 / **3.84** | 504 | 1.79 / 3.78 / **5.57** | 709 | 1.15 / 1.15 |
+| conf n=1 (single nap 10, global) | 0.81 / 1.85 / 2.66 | 504 | 1.20 / 2.65 / 3.85 | 709 | 1.11 / 1.12 |
+| conf n=2, bf16 latent | 0.91 / 2.50 / 3.41 | 552 | 1.35 / 3.58 / 4.93 | 757 | 1.13 / 1.12 |
+| conf n=2, per-head probes (h_in = 8, d_in = 48) | 0.92 / 2.38 / 3.30 | 144 | 1.39 / 3.41 / 4.80 | 169 | 1.25 / 1.27 |
+| conf n=2, float32 (pairs nap 8, global) | 0.73 / 2.55 / 3.29 | 432 | 1.09 / 3.73 / 4.82 | 637 | 1.13 / 1.11 |
+| conf p2_int8 STE n=2 (pairs nap 8) | 1.00 / 2.13 / 3.13 | 464 | 1.48 / 3.11 / 4.58 | 685 | 0.93 / 0.92 |
+| conf p2_int8 STE n=1 (pairs nap 8) | 0.84 / 1.49 / 2.33 | 464 | 1.23 / 2.17 / 3.41 | 685 | 1.10 / 1.07 |
+
+The other ladder options at B = 16,384 (24,576): int4 row scales 1.56 / 4.96 / 6.52 (9.46), shift 8 levels
+2.38 / 5.14 / 7.52 (11.02), int8 + shift + tau 0.33 1.09 / 5.14 / 6.23 (8.97), bfloat16 input 2.33 / 4.90 / 7.23
+(10.57). Peak memory is the same as on the RTX 5090 (same allocations).
+
+Inference (eval, no grad), ms per call:
+
+| cartridge | B = 1 | B = 64 | B = 4,096 | H100 / 5090 at 4,096 |
+| --- | --- | --- | --- | --- |
+| research (float32) | 0.177 | 0.230 | 1.083 | 2.15 |
+| ladder fused, float32 table (affine) | 0.041 | 0.038 | 0.391 | 1.12 |
+| ladder deployed int8 | 0.018 | **0.014** | 0.399 | 1.85 |
+| ladder deployed int4 | 0.019 | **0.014** | 0.407 | 1.94 |
+| ladder deployed int8 + shift 8 | **0.017** | **0.014** | 0.402 | 1.84 |
+| ladder deployed int8 + tau 0.33 | 0.019 | **0.014** | 0.222 | 1.73 |
+| ladder deployed int4 + shift 8 + tau 0.33 | 0.019 | **0.014** | 0.228 | 1.70 |
+| conf fused float32, n=2 (single nap 10) | 0.035 | 0.034 | 0.338 | 1.28 |
+| conf fused float32, n=1 (single nap 10) | 0.037 | 0.036 | 0.224 | 1.18 |
+| conf fused float32, n=2 (pairs nap 8) | 0.037 | 0.038 | 0.221 | 1.35 |
+| conf deployed p2 int8, n=2 (pairs nap 8) | 0.027 | 0.032 | 0.192 | 1.55 |
+| conf deployed p2 int8, n=1 (pairs nap 8) | 0.026 | 0.026 | **0.161** | 1.68 |
+
+Headline ratios H100 / RTX 5090: champion step 1.27 (16,384) and 1.26 (24,576), conf n=2 step 1.15 / 1.15, research
+step 1.60 / 1.63; inference at 4,096: ladder fused float32 1.12, deployed int8 1.85, conf p2 int8 n=1 1.68. The
+ladder still beats the research kernel by 1.85x per step (5090: 1.46x), and conf n=2 still steps 1.9x faster than the
+ladder champion (5090: 1.7x).
+
+`tau` on the H100 (`prune_tau` 0 ... 1.5 at the champion options, B = 16,384, same input): a linear fit over the rows
+read gives a training forward of `0.78 ms + 0.32 ms x rows` in float32 (`0.75 + 0.18 x rows` reading the int8 copy)
+and a deployed int8 forward at B = 4,096 of `0.117 + 0.057 ms x rows`; `tau = 0.33` (1.67 rows) takes the float32
+forward from 2.35 to 1.37 ms. Per row the H100 forward costs about 1.9x the RTX 5090's (0.17 ms).
+
+Nsight Compute on the H100 (B = 16,384, one champion training step; ncu runs the kernels at base clocks, so durations
+are 10-15% above the benchmark's; per-kernel times at full clocks from the PyTorch profiler: forward kernel 2.32 ms,
+backward 4.50, finalize 0.21, other 0.17 per step):
+
+| kernel | time | issue slots busy | L2 throughput | DRAM throughput | L2 hit | occupancy (achieved / theoretical) | registers | top limiter |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| forward, champion (affine folded) | 2.67 ms | 33% | 27% | 3.8% | 93% | 24.8% / 25% | 76 | latency: 1 CTA of 512 threads per SM (registers), warps stalled on L1/L2 loads (long scoreboard, 5.9 cycles per issued instruction, the largest stall) |
+| forward, plain | 1.59 ms | 45% | 55% | 6.3% | 95% | 49.1% / 50% | 64 | L2 latency / throughput (long scoreboard, 9.4 cycles per issued instruction) |
+| backward, champion | 5.42 ms | 71% (IPC 2.9) | 56% | 14.5% | 88% | 48.4% / 50% | 58 | instruction issue (ranking + reductions), then L2 |
+| backward, plain | 5.66 ms | 73% (IPC 3.0) | 64% | 13.6% | 90% | 48.7% / 50% | 58 | instruction issue, then L2 |
+| deployed int8 forward, B = 4,096 | 0.47 ms | 62% | 23% | | | 48.8% / 50% | 64 | instruction issue: the int8 unpack and scale (1.66x the float32 read's instructions; ALU pipe 49%) |
+| fused float32 forward, B = 4,096 | 0.43 ms | 41% | 50% | | | 49.0% / 50% | 64 | L2 |
+
+Two H100-specific findings, both in the forward:
+
+* **The affine-folded forward crosses a register cliff on sm_90.** The `FRead<float, 4, 1>` instantiation (the
+  champion: the multiplier applied to each row as it is read) uses 76 registers, so a 512-thread CTA needs 38,912
+  registers and only one fits per SM (25% occupancy); the plain instantiation uses 64 and runs two (50%). The
+  champion forward kernel takes 2.32 ms against 1.41 for the plain one (on the RTX 5090 the fold costs 0.07 ms). The
+  quantised and bfloat16-latent forwards (no fold) run at 1.6 ms. A register cap of 64 for that instantiation on
+  sm_90 (`__launch_bounds__(512, 2)`), or the float effective table for training on sm_90, would likely recover about
+  0.9 ms per step (not tried here: kernel code unchanged).
+* **The int8 read does not pay at B = 4,096 on the H100.** The deployed int8 forward is instruction-bound (62% issue,
+  23% L2), so the 4x fewer bytes buy nothing (0.399 vs 0.391 ms float32); on the RTX 5090 (more SMs at higher
+  clocks) it was 1.6x faster. `tau` still helps (0.222 ms at 0.33).
+
+Files: `benchmarks/results_ladder_2026-12-12/` holds `ladder_conf_bench_h100.json` / `.csv` / `.log` (and the
+repeat's log), the tau sweep (`tau_sweep.py`, `tau_sweep_h100.json`), the H100 / RTX 5090 side-by-side
+(`side_by_side_h100_5090.json`) and the test log. The report `doc/lutorch_ex/ladder_benchmark_report.pdf` collects
+both GPUs.
+
+Tests on sm_90: `pytest src/spiky/lutorch_ex/tests -k "ladder or thread_index" -q` with `LUTORCH_EX_LADDER_ORACLE`
+set: 408 passed, 0 skipped, 1688 deselected (15 s).
+
 ### H100 (shared GPU), before the forward rewrite
 
-Measured with `bench_ladder.py` on an H100 80GB HBM3 (sm_90, torch 2.9.1+cu130) that another job kept 85-100% busy:
+Superseded by the clean-GPU section above; kept for the history of the kernels. Measured with `bench_ladder.py` on an H100 80GB HBM3 (sm_90, torch 2.9.1+cu130) that another job kept 85-100% busy:
 **shared GPU, indicative only**. The numbers of record will come from re-runs of the benchmark on clean H100 and
 RTX 5090 machines. Champion layer (512 tables of 1024 x 48, nap 10, global single probes), `x ~ N(0, 1)`;
 "research" is the fused ladder kernel the cartridge was ported from (same maths, `--baseline-dir`).
