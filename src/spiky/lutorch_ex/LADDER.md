@@ -88,6 +88,33 @@ rounding), the rows of the unpruned ladder (`active`) and the positive probes (`
 reads). `to_deployment()` quantises the effective table with the cartridge's `table_quant` (a float-trained cartridge
 is quantised to int8, post-training); `load_deployment` rebuilds `DeployedLadderLUT`.
 
+### Tables as matrices, external optimizers (Muon)
+
+`cart.table_matrix_view()` returns a `TableMatrixView`: the trained table parameter `param` (`cart.weights`,
+`[G, tph, K = 2**nap, d_out]`; the latent weights when `table_quant` is set, float32 or bfloat16, the plain table
+otherwise), the per-table matrix shape `(G * tph, K, d_out)` (table `t` of group `g` is matrix `g * tph + t`, rows =
+cells, columns = output channels), its element strides `(K * d_out, d_out, 1)` and `never_read_rows = (0,)`.
+`matrices()` / `grad_matrices()` are `Tensor.view`s of the parameter / of its gradient (no copy; the gradient has the
+parameter's shape and contiguous layout, so the same view applies; cell 0's gradient is zero up to rounding).
+
+`spiky.lutorch_ex.TableMuon` is Muon per table on that view (Nesterov momentum 0.95, 5 bfloat16 Newton-Schulz steps
+batched over the tables on the `d_out x d_out` side, `p -= lr * scale * O` with `scale = max(1, K / d_out) ** 0.5` or an
+explicit one, cell-0 gradient zeroed, no weight decay). Zero momentum rows give exactly zero update rows.
+
+```python
+from spiky.lutorch_ex import TableMuon
+tmuon = TableMuon.for_cartridges([cart], lr=7e-4)          # tables only; affine, projections etc. on another optimizer
+others = torch.optim.AdamW([p for n, p in ffn.named_parameters() if not n.endswith("cartridge.weights")], lr=3e-4)
+```
+
+Cached derived state: `FusedLadderLUT` keeps, for no-grad forwards with the affine or quantisation on, the effective
+table (affine folded; quantised: its int8 copy and scales). The cache key holds the optimizer-step epoch
+(`optimizer_steps()`, bumped by a global `torch.optim` step post-hook on EVERY optimizer step, fused / foreach AdamW,
+Muon, any `torch.optim.Optimizer` subclass) and the module's generation (`invalidate_caches()`, also called by
+`load_state_dict`); the tensors' `_version` is only an extra key (a fused kernel or a write through `.data` does not
+bump it). After an in-place write outside an optimizer step, call `cart.invalidate_caches()` or
+`invalidate_table_caches(model)`. `to_deployment()` is rebuilt on every call.
+
 ## Kernels
 
 `cartridges/csrc/ladder.cu`, extension `lutorch_ex_ladder` (JIT-built for the visible GPU; nothing is
@@ -180,7 +207,11 @@ of tau / shift / quantisation; cell-TV; anchors; state_dict; the research implem
 forward and every gradient, every option combination, edge cases, launch variants, B = 16,384 and 24,576 at the
 champion shape, low precision, refusals, a missing extension, the cell-TV kernel, Lion and SGD+momentum on bfloat16
 latent tables) and `tests/test_ladder_deploy.py` (deployment against the fake-quant training forward, the CUDA kernel
-against the CPU definition, B = 1 / 64 / 4096, the integer shift path, export / load with and without decompress).
+against the CPU definition, B = 1 / 64 / 4096, the integer shift path, export / load with and without decompress)
+and `tests/test_ladder_muon.py` (the matrix view round trip and the gradient layout, reference and fused, float32 and
+bfloat16, plain and int8; the inference cache after fused / foreach / for-loop AdamW, SGD, TableMuon, a custom
+optimizer writing through `.data`, manual in-place writes and `load_state_dict`; the deployment export after an update;
+TableMuon against a per-table Newton-Schulz loop, zero rows, orthogonality, a bfloat16 training run).
 
 ```bash
 PYTHONPATH=src python -m pytest src/spiky/lutorch_ex/tests/test_ladder_reference.py \

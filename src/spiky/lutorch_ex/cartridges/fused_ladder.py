@@ -73,9 +73,10 @@ class FusedLadderLUT(LadderBase):
 
     def _cached_effective_table(self, aff):
         """Inference (no grad): the effective table Q(W a) of the current parameters (and, quantised, its int8 copy and
-        scales), kept between calls and rebuilt when a parameter or an option changes (keyed on the tensors' version
-        counters)."""
-        key = (self.weights.data_ptr(), self.weights._version, self.weights.dtype,
+        scales), kept between calls and rebuilt when a parameter or an option changes. Keyed on the optimizer-step
+        epoch and the module's generation (:meth:`LadderBase.invalidate_caches`), plus the tensors' identity, dtype and
+        version counters (which alone would miss a fused optimizer's in-place update or a write through ``.data``)."""
+        key = (self._cache_epoch(), self.weights.data_ptr(), self.weights._version, self.weights.dtype,
                None if aff is None else (self.aff_mult.data_ptr(), self.aff_mult._version),
                self.quant_bits, self.quant_gran)
         cache = getattr(self, "_eff_cache", None)

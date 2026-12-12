@@ -26,6 +26,8 @@ from .cartridges import (
     cell_tv_penalty,
     rational_uncertainty,
 )
+from .cartridges.ladder_base import TableMatrixView, invalidate_table_caches, optimizer_steps
+from .optim import TableMuon
 from .lut_base import MultiHeadLUT
 from .lut_spec import LUTSpec
 from .projection import ProjectionMHL, SupportsDecompressBake
@@ -59,4 +61,8 @@ __all__ = [
     "DeployedLadderLUT",
     "LadderKnobs",
     "SupportsDeploymentExport",
+    "TableMatrixView",
+    "TableMuon",
+    "invalidate_table_caches",
+    "optimizer_steps",
 ]

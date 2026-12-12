@@ -21,19 +21,93 @@ routing, table dropout) the ladder's options (the maths is in :mod:`._ladder_mat
   exclusive with ``prune_tau`` (a forward with both > 0 raises).
 
 All of them are the identity when off: the default is the plain ladder.
+
+Tables as matrices (for an external optimizer, e.g. :class:`~spiky.lutorch_ex.optim.TableMuon`):
+:meth:`LadderBase.table_matrix_view` returns the trained table parameter ``weights`` (the latent weights when
+``table_quant`` is set, in the table's own dtype; the plain table otherwise) with its per-table matrix view
+``[G * tph, K = 2**nap, d_out]`` (one ``[cells, out]`` matrix per table, table ``t`` of group ``g`` at index
+``g * tph + t``). The view is a ``Tensor.view`` of the parameter (no copy, shared storage); the gradient
+``weights.grad`` has the parameter's shape and (contiguous) layout, so the same view applies to it. Cell 0 (the
+all-zeros cell) is never read by the ladder; its gradient is zero up to rounding noise.
+
+Derived state and in-place updates: the only state derived from the parameters and kept between calls is
+:class:`~spiky.lutorch_ex.cartridges.fused_ladder.FusedLadderLUT`'s inference cache (the effective table with the
+affine folded in and, quantised, its int8 copy and scales). It is keyed on the parameters' identity and on two
+counters, NOT on the tensors' ``_version`` alone (a fused optimizer kernel or a write through ``.data`` does not bump
+it): :data:`optimizer_steps` (every ``torch.optim.Optimizer.step``, any optimizer, through a global step post-hook
+registered when this module is imported) and the module's own generation, bumped by :meth:`invalidate_caches` (and
+by ``load_state_dict``). An in-place write outside an optimizer step must call :meth:`invalidate_caches` (or
+:func:`invalidate_table_caches` on the model). The deployment export (:meth:`to_deployment`) is rebuilt on every call.
 """
 from __future__ import annotations
 
-from typing import Optional
+from dataclasses import dataclass
+from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
+from torch.optim.optimizer import register_optimizer_step_post_hook
 
 from ..anchors import global_even_coverage
 from . import _ladder_math as lm
 from .manifesto_base import ManifestoLUT, _COMPILE_ENABLED
 
 PROBE_SCOPES = ("head", "global")
+
+# -- the optimizer-step epoch: every torch optimizer step (any class, fused / foreach / custom subclasses: the hook is
+# called by torch.optim.Optimizer's step wrapper) bumps it, which invalidates every cached derived table.
+_OPT_STEPS = [0]
+
+
+def _bump_optimizer_steps(*_args, **_kw):
+    _OPT_STEPS[0] += 1
+
+
+register_optimizer_step_post_hook(_bump_optimizer_steps)
+
+
+def optimizer_steps() -> int:
+    """Number of ``torch.optim.Optimizer.step`` calls since import (all optimizers of the process)."""
+    return _OPT_STEPS[0]
+
+
+def invalidate_table_caches(module: nn.Module) -> int:
+    """Call :meth:`LadderBase.invalidate_caches` on every ladder cartridge in ``module`` (after an in-place write to
+    the parameters outside an optimizer step). Returns the number of cartridges."""
+    n = 0
+    for m in module.modules():
+        if isinstance(m, LadderBase):
+            m.invalidate_caches()
+            n += 1
+    return n
+
+
+@dataclass(frozen=True)
+class TableMatrixView:
+    """The ladder table parameter as a batch of per-table matrices (see the module docstring).
+
+    ``param``: the ``nn.Parameter`` (``[G, tph, K, d_out]``, contiguous); ``shape``: ``(G * tph, K, d_out)``;
+    ``strides``: the view's element strides ``(K * d_out, d_out, 1)``; ``never_read_rows``: the cells the ladder never
+    reads (``(0,)``). :meth:`matrices` / :meth:`grad_matrices` return the views (no copy)."""
+    param: nn.Parameter
+    shape: Tuple[int, int, int]
+    strides: Tuple[int, int, int]
+    never_read_rows: Tuple[int, ...] = (0,)
+
+    def matrices(self) -> torch.Tensor:
+        """``param`` viewed as ``[G * tph, K, d_out]`` (shares storage; writes go to the parameter)."""
+        return _matrix_view(self.param, self.shape)
+
+    def grad_matrices(self) -> Optional[torch.Tensor]:
+        """``param.grad`` viewed as ``[G * tph, K, d_out]``, or None before a backward."""
+        g = self.param.grad
+        return None if g is None else _matrix_view(g, self.shape)
+
+
+def _matrix_view(t: torch.Tensor, shape) -> torch.Tensor:
+    if not t.is_contiguous():
+        raise RuntimeError(f"ladder table tensor {tuple(t.shape)} is not contiguous: no matrix view without a copy")
+    return t.view(shape)
 TABLE_QUANTS = (None, "int8", "int4")
 
 
@@ -77,6 +151,7 @@ class LadderBase(ManifestoLUT):
         if self.table_affine:
             self.aff_mult = nn.Parameter(torch.zeros(G, tph, spec.d_out))
             self.aff_bias = nn.Parameter(torch.zeros(G, tph, spec.d_out))
+        self._param_gen = 0
         self._refresh_coords()
 
     # -- coordinates -------------------------------------------------------------------------------------------------
@@ -94,6 +169,24 @@ class LadderBase(ManifestoLUT):
     def _load_from_state_dict(self, *args, **kw):
         super()._load_from_state_dict(*args, **kw)
         self._refresh_coords()
+        self.invalidate_caches()
+
+    # -- tables as matrices; cached derived state --------------------------------------------------------------------
+
+    def table_matrix_view(self) -> TableMatrixView:
+        """The table parameter and its per-table matrix view ``[G * tph, K, d_out]``; see :class:`TableMatrixView`."""
+        G, tph, K, d_out = self.weights.shape
+        return TableMatrixView(self.weights, (G * tph, K, d_out), (K * d_out, d_out, 1), (0,))
+
+    def invalidate_caches(self) -> None:
+        """Drop every cached state derived from the parameters (call after an in-place write to ``weights`` /
+        ``aff_mult`` outside a ``torch.optim.Optimizer.step``; optimizer steps invalidate by themselves)."""
+        self._param_gen = getattr(self, "_param_gen", 0) + 1
+        self.__dict__.pop("_eff_cache", None)
+
+    def _cache_epoch(self) -> tuple:
+        """The part of a cache key that changes on every optimizer step and every :meth:`invalidate_caches`."""
+        return (_OPT_STEPS[0], getattr(self, "_param_gen", 0))
 
     # -- options -----------------------------------------------------------------------------------------------------
 
