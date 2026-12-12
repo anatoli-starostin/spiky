@@ -194,20 +194,24 @@ peak MiB, rows read, and the forward's *logical* GB/s: the row bytes its loads r
 and L1, not DRAM traffic), inference at B = 1, 64, 4,096
 (the fused class and the deployed int8 / int4 / shift / tau forms), and, when given, the research fused ladder as the
 baseline. It prints the GPU, warns when the GPU was busy before the run, and writes `<out>.json` / `<out>.csv`.
+By default it also times the confidence cartridge at the same shape and prints a side-by-side summary
+([Ladder vs confidence](#ladder-vs-confidence-rtx-5090)); `--no-confidence` skips that part.
 
 From a fresh clone (CUDA toolkit with `nvcc` matching torch's CUDA major version, e.g. 13.0; builds for the visible
 GPU: sm_90 H100, sm_120 RTX 5090):
 
 ```bash
-git clone https://github.com/anatoli-starostin/spiky.git && cd spiky && git checkout feature/lutorch_ex-ladder
+git clone https://github.com/anatoli-starostin/spiky.git && cd spiky && git checkout feature/lutorch_ex-ladder-fwd      # feature/lutorch_ex-ladder once merged
 python -m venv .venv && . .venv/bin/activate
 pip install --index-url https://download.pytorch.org/whl/cu130 torch==2.9.1 && pip install ninja setuptools numpy
 export CUDA_HOME=/usr/local/cuda TORCH_EXTENSIONS_DIR=$PWD/.torch_ext
 PYTHONPATH=src python -m spiky.lutorch_ex.benchmarks.bench_ladder --out ladder_bench \
-    [--baseline-dir <directory holding the research pareto16 package>] [--quick] [--reference]
+    [--baseline-dir <directory holding the research pareto16 package>] [--quick] [--reference] [--no-confidence]
 ```
 
-The first call builds the extension (about 1.5 minutes). The run takes a few minutes (`--quick`: under one).
+The first call builds the ladder extension (about 1.5 minutes) and, with the confidence part, the
+`lutorch_ex_fused_confidence` and `lutorch_ex_pow2_int8_read` extensions (about 30-60 s each; the int8 read builds for
+sm_90 and sm_120 only). The run takes about 5 minutes (`--quick`: about one).
 
 ## Numbers
 
@@ -259,6 +263,99 @@ Forward kernel alone (CUDA events, B = 16,384, affine as a precomputed table, dr
 rows read gives `fwd ~ 0.30 ms + 0.17 ms x rows per table` (before: `~1.1 ms + 0.15 ms x rows`), so `tau = 0.33`
 (1.67 of 5 rows) takes the forward from 1.16 to 0.59 ms (before: 1.87 to 1.36). The fixed part is the dropout mask,
 the item build (0.22 ms) and the output; the per-row part is the L2 traffic (8.1 GB of rows per forward at 5 rows).
+
+### Ladder vs confidence (RTX 5090)
+
+`bench_ladder.py` (confidence part on by default) on the same idle RTX 5090 (nvidia-smi 0%, 34 MiB before the run;
+benchmark code at cbc065d1 plus the confidence section), `x ~ N(0, 1)`, tables `~N(0, 0.02)`. Speed only: which
+cartridge models better is not measured here.
+
+Confidence setup: the champion's shape -- 8 groups x tph 64 = 512 tables, d_out 48, the same `[B, 8, 48]` input seen
+as one 384-wide head (`LUTSpec(h_in=1, h_out=8, tph=64, d_in=384, d_out=48)`, a fan-out: every group's probes may read
+any of the 384 coordinates, the conf family's form of global probes; its own anchor draw, not
+`global_even_coverage`). `FusedConfidenceLUT` takes the champion's single anchors and nap 10.
+`FusedQuantisedConfidenceLUT` and `DeployedQuantisedConfidenceLUT` (the pow2 int8 read) cover only pairs anchors and
+nap <= 8, so their rows use the closest geometry they run, **pairs nap 8** (256-cell tables, 4x smaller), and a float32
+`FusedConfidenceLUT` row at pairs nap 8 separates quantisation from geometry. Options are the classes' defaults:
+`beta_init 2.0, gamma_init 1.0, read_tau_init 0.5` (n = 2), learnable `beta / gamma / tau`, no table dropout,
+`quant_mode "p2_int8"` without overrides, default `CudaKnobs`; `read_top_n` has no default: 2 (the README's examples)
+and 1. There is no int4 confidence form. The ladder rows are the same run's (they reproduce the table above).
+
+Training, ms (fwd / bwd / step) and peak MiB:
+
+| cartridge | B = 16,384 | peak | B = 24,576 | peak |
+| --- | --- | --- | --- | --- |
+| ladder plain (no dropout) | 1.29 / 5.16 / 6.45 | 240 | 1.95 / 7.91 / 9.86 | 264 |
+| ladder champion (affine, dropout 0.2) | 1.16 / 4.61 / 5.78 | 248 | 1.77 / 6.86 / 8.63 | 276 |
+| ladder + int8 (STE) | 1.08 / 4.60 / 5.68 | 344 | 1.48 / 6.79 / 8.27 | 372 |
+| ladder + int4 (STE) | 1.08 / 4.60 / 5.67 | 344 | 1.48 / 6.78 / 8.26 | 372 |
+| ladder + tau 0.33 | 0.59 / 4.57 / 5.15 | 248 | 0.89 / 6.81 / 7.69 | 276 |
+| ladder bf16 latent + int8 | 1.02 / 4.50 / 5.52 | 296 | 1.41 / 6.79 / 8.20 | 324 |
+| **conf n=2** (single nap 10, global) | 0.86 / 2.48 / **3.33** | 504 | 1.21 / 3.63 / **4.84** | 709 |
+| conf n=1 (single nap 10, global) | 0.67 / 1.73 / 2.40 | 504 | 0.95 / 2.49 / 3.45 | 709 |
+| conf n=2, bf16 latent | 0.57 / 2.43 / 3.01 | 552 | 0.85 / 3.57 / 4.42 | 757 |
+| conf n=2, per-head probes (h_in = 8, d_in = 48) | 0.50 / 2.15 / 2.64 | 144 | 0.74 / 3.05 / 3.78 | 169 |
+| conf n=2, float32 (pairs nap 8, global) | 0.67 / 2.25 / 2.91 | 432 | 1.01 / 3.33 / 4.34 | 637 |
+| conf p2_int8 STE n=2 (pairs nap 8) | 0.72 / 2.62 / 3.35 | 464 | 1.08 / 3.92 / 5.00 | 685 |
+| conf p2_int8 STE n=1 (pairs nap 8) | 0.51 / 1.62 / 2.13 | 464 | 0.76 / 2.41 / 3.17 | 685 |
+
+Inference (eval, no grad), ms per call:
+
+| cartridge | B = 1 | B = 64 | B = 4,096 |
+| --- | --- | --- | --- |
+| ladder fused, float32 table (affine) | 0.020 | 0.017 | 0.348 |
+| ladder deployed int8 | **0.009** | 0.010 | 0.216 |
+| ladder deployed int4 | 0.010 | **0.009** | 0.210 |
+| ladder deployed int8 + tau 0.33 | 0.009 | 0.008 | 0.128 |
+| conf fused float32, n=2 (single nap 10) | 0.017 | 0.024 | 0.265 |
+| conf fused float32, n=1 (single nap 10) | 0.017 | 0.018 | 0.189 |
+| conf fused float32, n=2 (pairs nap 8) | 0.018 | 0.023 | 0.164 |
+| conf deployed p2 int8, n=2 (pairs nap 8) | 0.013 | 0.022 | 0.124 |
+| conf deployed p2 int8, n=1 (pairs nap 8) | 0.014 | 0.016 | **0.096** |
+
+Reads, sizes and the forward's logical GB/s (B = 16,384 training, B = 4,096 inference):
+
+| cartridge | rows per (sample, table) | bytes per (sample, table) | parameters | table / payload | logical GB/s |
+| --- | --- | --- | --- | --- | --- |
+| ladder champion, float32 | 5.0 (positive steps; x 0.8 kept) | 960 | 25,214,976 | 96.0 MiB | 5,530 (train) / 5,790 (infer) |
+| ladder int8 (training reads the int8 copy) | 5.0 | 240 | 25,214,976 | 24.1 MiB deployed | 1,490 / 2,330 |
+| ladder int4 deployed | 5.0 | 120 | | 12.1 MiB deployed | 1,200 |
+| ladder + tau 0.33 (float32 / int8) | 1.67 | 320 / 80 | 25,214,976 | 96.0 / 24.1 MiB | 3,640 / 1,310 |
+| conf n=2, float32, nap 10 | 2 | 384 | 25,165,827 | 96.0 MiB | 3,760 / 3,030 |
+| conf n=1, float32, nap 10 | 1 | 192 | 25,165,826 | 96.0 MiB | 2,410 / 2,130 |
+| conf n=2, float32, pairs nap 8 | 2 | 384 | 6,291,459 | 24.0 MiB | 4,840 / 4,920 |
+| conf p2_int8 STE n=2 (training reads the float32 master) | 2 | 384 | 6,291,459 | 24.0 MiB | 4,470 |
+| conf p2 int8 deployed n=2 / n=1 | 2 / 1 | 96 / 48 | | 6.1 MiB deployed | 1,630 / 1,050 |
+
+(Conf rows are nominal: n cells per table; the int8 read may skip a blend partner. Parameters: the ladder's include
+the 2 x 512 x 48 affine; the conf's the beta / gamma / tau scalars.)
+
+Where each wins, and why:
+
+* **Training step: confidence, about 1.7x** at the same geometry (3.33 vs 5.78 ms at 16,384; 4.84 vs 8.63 at 24,576).
+  The difference is the backward (2.5 vs 4.6 ms): conf scatters a gradient into n = 2 cells per table, the ladder
+  into every positive step (~5 per table, straight-through, also with tau). The conf forward reads 2 rows instead of
+  5 but ranks and scores 10 margins, so it is less bandwidth-bound (3.8 TB/s logical vs 5.5) and only 1.35x faster;
+  the ladder with tau 0.33 has the fastest forward (0.59 ms, 1.67 rows) but keeps its backward, so its step is 5.15.
+* **Peak memory: ladder** (248 vs 504 MiB at 16,384). It is the conf family's fan-out, not its kernel: the global
+  probes are run as `x[:, in_head]`, an `[B, 8, 384]` copy of the input and its gradient (2 x 192 MiB at 16,384).
+  With per-head probes (`h_in = 8, d_in = 48`, the ladder's "head" scope) conf needs 144 MiB and steps in 2.64 ms; a
+  conf kernel that read one shared 384-wide head would remove the copy for global probes.
+* **Quantised training: the ladder's STE is free, conf's is not.** Ladder int8 / int4 steps are no slower than
+  float32 (the forward reads a 1-byte copy); conf p2_int8 STE costs +15% over float32 at the same pairs nap 8 geometry
+  (3.35 vs 2.91 ms: the table-exponent pass, the per-table integers saved for the backward, the float32 master read).
+  It is still 1.7x faster per step than ladder int8 (5.68), on a 4x smaller table (nap 8: the quantised conf kernels
+  stop at nap 8, pairs anchors).
+* **Batch inference (4,096): even between ladder int8 + tau and conf int8 n=2** (0.128 vs 0.124 ms: 80 vs 96 bytes per
+  (sample, table)); **conf int8 n=1 is fastest** (0.096, 48 bytes); ladder int8 / int4 without tau read 5 rows
+  (0.216 / 0.210), and float32 conf beats float32 ladder (0.265 vs 0.348) for the same reason. Time follows the bytes
+  read per (sample, table) on both, so the ladder's lever is tau, conf's is n and the int8 read.
+* **Small batches (1, 64): ladder deployed** (0.009-0.010 ms vs 0.013-0.022). Both are launch-bound; the ladder deploy
+  path is one prep-free kernel per call, the conf path also gathers the fan-out input copy (and the deployed read
+  takes float32 input only).
+* **Size:** at the champion's nap 10 the tables are the same 25.2 M values (96 MiB float32). Deployed, ladder int4 is
+  12.1 MiB and int8 24.1 MiB; conf has only int8 and only up to nap 8 (6.1 MiB at pairs nap 8), so a nap 10 conf
+  deploys only in float32 (96 MiB).
 
 ### H100 (shared GPU), before the forward rewrite
 

@@ -4,7 +4,14 @@
                                                                                   # PYTHONPATH=src or spiky installed
 Options: ``--quick`` (fewer options and repetitions), ``--baseline-dir DIR`` (a directory holding the research
 ``pareto16`` package whose fused ladder kernel is timed as the baseline), ``--reference`` (also time the PyTorch
-LadderLUT, at B = 4,096: its embedding_bag backward fails at 16,384 x 512 tables), ``--reps N``.
+LadderLUT, at B = 4,096: its embedding_bag backward fails at 16,384 x 512 tables), ``--reps N``,
+``--no-confidence`` (skip the confidence comparison, which is on by default).
+
+Confidence comparison (default on): FusedConfidenceLUT (training and fp32 inference) and FusedQuantisedConfidenceLUT
+(p2_int8 straight-through training) / DeployedQuantisedConfidenceLUT (the pow2 int8 read) at the champion's shape --
+512 tables, d_out 48, the same input seen as one 384-wide head (fan-out: global probes), single anchors and nap 10
+where the class takes them, pairs nap 8 for the quantised classes (they cover nothing else) -- with the classes'
+default options (``CONF_DEFAULTS``), then a side-by-side summary against the ladder rows. There is no int4 conf form.
 
 Geometry: the champion layer, ``LUTSpec(h_in=8, h_out=8, tph=64, nap=10, d_in=48, d_out=48, anchor_mode="single")``
 with global probes (8 x 64 = 512 tables of 1024 x 48 cells, 25.2 M table values), inputs ``x ~ N(0, 1)`` of shape
@@ -38,7 +45,8 @@ import time
 
 import torch
 
-from spiky.lutorch_ex import LUTSpec, FusedLadderLUT, LadderLUT, DeployedLadderLUT
+from spiky.lutorch_ex import (LUTSpec, FusedLadderLUT, LadderLUT, DeployedLadderLUT, FusedConfidenceLUT,
+                              FusedQuantisedConfidenceLUT, DeployedQuantisedConfidenceLUT)
 
 CHAMPION = dict(h_in=8, h_out=8, tph=64, nap=10, d_in=48, d_out=48, anchor_mode="single")
 TRAIN_B = (16384, 24576)
@@ -188,7 +196,7 @@ def make_baseline(baseline_dir: str):
 def deployed_from(opts: dict):
     f = make_fused(opts)
     p = f.to_deployment()
-    return DeployedLadderLUT(f.spec, p["tensors"], p["meta"], device="cuda"), f
+    return DeployedLadderLUT(f.spec, p["tensors"], p["meta"], device="cuda"), f, p
 
 
 CH = dict(table_affine=True, table_dropout_rate=0.2)            # the champion's training options
@@ -214,6 +222,93 @@ DEPLOY_OPTIONS = [
 ]
 
 
+# ---------------------------------------------------------------------------------------------------- confidence
+# The confidence cartridge at the ladder champion's shape: 8 groups x tph 64 = 512 tables, d_out 48, the same input
+# (the [B, 8, 48] tensor seen as [B, 1, 384]: a fan-out spec, h_in = 1, so every group's probes may read any of the
+# 384 coordinates -- the conf family's form of global probes; the anchors are its own draw, not global_even_coverage).
+# FusedConfidenceLUT takes the champion's single anchors and nap 10. FusedQuantisedConfidenceLUT and
+# DeployedQuantisedConfidenceLUT (the p2_int8 read) cover pairs anchors and nap <= 8 only, so their rows use the
+# closest geometry they run, pairs nap 8 (256-cell tables), and a float32 FusedConfidenceLUT row at that geometry
+# isolates the quantisation from the geometry change. Everything else is the class defaults (README, "Constructor
+# arguments"): beta_init 2.0, gamma_init 1.0, read_tau_init 0.5, learnable beta / gamma / tau, no table dropout,
+# quant_mode "p2_int8" without overrides; read_top_n (required, no default) 2 as in the README's examples, and 1.
+CONF_GEOM = dict(h_in=1, h_out=8, tph=64, d_in=384, d_out=48)
+CONF_SINGLE10 = LUTSpec(nap=10, anchor_mode="single", **CONF_GEOM)
+CONF_PAIRS8 = LUTSpec(nap=8, anchor_mode="pairs", **CONF_GEOM)
+CONF_HEAD = LUTSpec(nap=10, anchor_mode="single", h_in=8, h_out=8, tph=64, d_in=48, d_out=48)    # per-head probes
+CONF_DEFAULTS = ("beta_init 2.0, gamma_init 1.0, read_tau_init 0.5 (n=2), learnable_score / read_tau_learnable True, "
+                 "table_dropout_rate 0.0, weight_init_std 1e-3 (then tables ~N(0, 0.02) for the benchmark), "
+                 "quant_mode p2_int8 (no overrides), default CudaKnobs")
+# (name, class, spec, read_top_n, latent dtype)
+CONF_TRAIN = [
+    ("conf n=2 (single nap10 global)", FusedConfidenceLUT, CONF_SINGLE10, 2, "fp32"),
+    ("conf n=1 (single nap10 global)", FusedConfidenceLUT, CONF_SINGLE10, 1, "fp32"),
+    ("conf n=2, bf16 latent", FusedConfidenceLUT, CONF_SINGLE10, 2, "bf16"),
+    ("conf n=2, head probes", FusedConfidenceLUT, CONF_HEAD, 2, "fp32"),
+    ("conf n=2 (pairs nap8 global)", FusedConfidenceLUT, CONF_PAIRS8, 2, "fp32"),
+    ("conf p2_int8 STE n=2 (pairs nap8)", FusedQuantisedConfidenceLUT, CONF_PAIRS8, 2, "fp32"),
+    ("conf p2_int8 STE n=1 (pairs nap8)", FusedQuantisedConfidenceLUT, CONF_PAIRS8, 1, "fp32"),
+]
+QUICK_CONF_TRAIN = {"conf n=2 (single nap10 global)", "conf p2_int8 STE n=2 (pairs nap8)"}
+# (name, kind, spec, read_top_n): kind "fused" = FusedConfidenceLUT eval, "deployed" = the p2_int8 int8 read
+CONF_INFER = [
+    ("conf fp32 n=2 (single nap10)", "fused", CONF_SINGLE10, 2),
+    ("conf fp32 n=1 (single nap10)", "fused", CONF_SINGLE10, 1),
+    ("conf fp32 n=2 (pairs nap8)", "fused", CONF_PAIRS8, 2),
+    ("conf p2 int8 n=2 (pairs nap8)", "deployed", CONF_PAIRS8, 2),
+    ("conf p2 int8 n=1 (pairs nap8)", "deployed", CONF_PAIRS8, 1),
+]
+
+
+def make_conf(cls, spec, n, latent="fp32", seed=1000):
+    c = cls(spec, seed=seed, read_top_n=n).cuda()
+    with torch.no_grad():                    # trained-looking tables, as make_fused
+        c.weights.normal_(0, 0.02)
+    if latent == "bf16":
+        c.weights.data = c.weights.data.bfloat16()
+    return c
+
+
+def conf_input(x):
+    """The benchmark input [B, 8, 48] as the conf spec wants it."""
+    return x.reshape(x.shape[0], 1, -1)
+
+
+def table_info(module):
+    """(parameter count, bytes of the trainable table) of a training cartridge."""
+    return sum(p.numel() for p in module.parameters()), module.weights.numel() * module.weights.element_size()
+
+
+def payload_bytes(payload):
+    """Bytes of every tensor of a deployment payload (tables, scales, anchors, scalars)."""
+    return sum(t.numel() * t.element_size() for t in payload["tensors"].values() if torch.is_tensor(t))
+
+
+# ---------------------------------------------------------------------------------------------------- summary
+
+def side_by_side(rows):
+    """Ladder vs confidence: training step and inference ms per batch size, one column per cartridge."""
+    def get(section, option, B, key):
+        for r in rows:
+            if r["section"] == section and r["option"] == option and r["B"] == B and r["impl"] != "research":
+                return r[key]
+        return None
+    f = lambda v, p=3: "-" if v is None else f"{v:.{p}f}"
+    print("\nside by side, training (fwd / bwd / step ms, peak MiB):")
+    cols = ["plain", "champion (affine, drop 0.2)", "champion + int8", "champion + int4", "champion + tau 0.33",
+            "champion, bf16 latent + int8"] + [c[0] for c in CONF_TRAIN]
+    for B in TRAIN_B:
+        for c in cols:
+            if get("train", c, B, "step_ms") is not None:
+                print(f"  B={B:6d}  {c:34s} {f(get('train', c, B, 'fwd_ms')):>7s} {f(get('train', c, B, 'bwd_ms')):>7s}"
+                      f" {f(get('train', c, B, 'step_ms')):>7s}  {f(get('train', c, B, 'peak_mib'), 0):>5s} MiB")
+    print("side by side, inference (ms per call):")
+    cols = ["fp32 table (affine)", "int8", "int4", "int8 + tau 0.33"] + [c[0] for c in CONF_INFER]
+    print("  " + " | ".join(["option".ljust(30)] + [f"B={B}".rjust(8) for B in INFER_B]))
+    for c in cols:
+        print("  " + " | ".join([c.ljust(30)] + [f(get("infer", c, B, "fwd_ms")).rjust(8) for B in INFER_B]))
+
+
 # ---------------------------------------------------------------------------------------------------- main
 
 def main(argv=None):
@@ -224,6 +319,9 @@ def main(argv=None):
     ap.add_argument("--reference", action="store_true")
     ap.add_argument("--reps", type=int, default=None)
     ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--no-confidence", action="store_true",
+                    help="skip the confidence-cartridge comparison (FusedConfidenceLUT, FusedQuantisedConfidenceLUT, "
+                         "DeployedQuantisedConfidenceLUT at the champion's shape)")
     a = ap.parse_args(argv)
     if not torch.cuda.is_available():
         sys.exit("bench_ladder needs a CUDA GPU")
@@ -237,7 +335,7 @@ def main(argv=None):
                 l2_mib=props.L2_cache_size / 2 ** 20, peak_dram_gbps=None if peak_bw is None else peak_bw / 1e9,
                 torch=torch.__version__, cuda=torch.version.cuda, python=platform.python_version(),
                 commit=git_commit(), time=time.strftime("%Y-%m-%d %H:%M:%S"), gpu_state_before=state, busy=busy,
-                reps=reps)
+                reps=reps, confidence_options=None if a.no_confidence else CONF_DEFAULTS)
     print(f"GPU: {props.name} (sm_{props.major}{props.minor}, {props.multi_processor_count} SMs, L2 "
           f"{head['l2_mib']:.0f} MiB, peak DRAM {head['peak_dram_gbps'] or float('nan'):.0f} GB/s); torch "
           f"{torch.__version__}, CUDA {torch.version.cuda}; commit {head['commit']}")
@@ -248,17 +346,19 @@ def main(argv=None):
     rows = []
 
     def add(section, impl, option, B, fwd=None, bwd=None, step=None, peak=None, reads=None, active=None,
-            bytes_per_value=4, keep=1.0):
+            bytes_per_value=4, keep=1.0, params=None, table_bytes=None):
         gbps = None
         if fwd and reads is not None:
             gbps = B * spec.n_tables * keep * reads * spec.d_out * bytes_per_value / (fwd * 1e-3) / 1e9
         row = dict(section=section, impl=impl, option=option, B=B, fwd_ms=fwd, bwd_ms=bwd, step_ms=step,
-                   peak_mib=peak, reads=reads, active=active, fwd_logical_gbps=gbps)
+                   peak_mib=peak, reads=reads, active=active, fwd_logical_gbps=gbps, params=params,
+                   table_bytes=table_bytes, bytes_per_value=bytes_per_value)
         rows.append(row)
         f = lambda v, p=3: "-" if v is None else f"{v:.{p}f}"
-        print(f"  {section:5s} {impl:9s} {option:34s} B={B:6d}  fwd {f(fwd):>7s}  bwd {f(bwd):>7s}  step "
+        print(f"  {section:5s} {impl:10s} {option:34s} B={B:6d}  fwd {f(fwd):>7s}  bwd {f(bwd):>7s}  step "
               f"{f(step):>7s} ms  peak {f(peak, 0):>6s} MiB  reads {f(reads, 2):>5s}/{f(active, 2):>5s}  "
-              f"{f(gbps, 0):>5s} logical GB/s", flush=True)
+              f"{f(gbps, 0):>5s} logical GB/s  table {f(table_bytes and table_bytes / 2 ** 20, 1):>6s} MiB",
+              flush=True)
 
     # ---- training
     print("training (train mode, forward + backward):")
@@ -282,10 +382,28 @@ def main(argv=None):
             # bytes per value the forward reads: the int8 copy of a quantised table, else the latent table (the
             # affine multiplier is folded into the reads)
             bpv = 1 if opts.get("table_quant") else 2 if opts.get("latent") == "bf16" else 4
+            npar, tb = table_info(c)
             add("train", "fused", name, B, fwd, bwd, step, peak, st["read"], st["active"], bpv,
-                keep=1.0 - opts.get("table_dropout_rate", 0.0))
+                keep=1.0 - opts.get("table_dropout_rate", 0.0), params=npar, table_bytes=tb)
             del c
             torch.cuda.empty_cache()
+        if not a.no_confidence:
+            for name, cls, cspec, n, latent in CONF_TRAIN:
+                if a.quick and name not in QUICK_CONF_TRAIN:
+                    continue
+                try:
+                    c = make_conf(cls, cspec, n, latent)
+                    xc = conf_input(x32) if cspec.h_in == 1 else x32
+                    fwd, bwd, step, peak = train_timings(c, xc, reps)
+                    npar, tb = table_info(c)
+                    # the forward reads n cells per table (FusedQuantisedConfidenceLUT: the float32 master rows,
+                    # quantised in registers)
+                    add("train", "conf" if cls is FusedConfidenceLUT else "conf-quant", name, B, fwd, bwd, step,
+                        peak, n, None, 2 if latent == "bf16" else 4, params=npar, table_bytes=tb)
+                    del c
+                except Exception as e:                # report and go on
+                    print(f"  {name} failed: {type(e).__name__}: {str(e)[:300]}")
+                torch.cuda.empty_cache()
         del x32
 
     # ---- inference
@@ -301,18 +419,41 @@ def main(argv=None):
                 print(f"  baseline failed: {type(e).__name__}: {e}")
         c = make_fused(dict(table_affine=True))
         st = c.read_stats(x[:4096])
-        add("infer", "fused", "fp32 table (affine)", B, eval_ms(c, x, reps), reads=st["read"], active=st["active"])
+        npar, tb = table_info(c)
+        add("infer", "fused", "fp32 table (affine)", B, eval_ms(c, x, reps), reads=st["read"], active=st["active"],
+            params=npar, table_bytes=tb)
         del c
         for name, opts in DEPLOY_OPTIONS:
             if a.quick and "shift" in name and "tau" not in name:
                 continue
-            dep, f = deployed_from(opts)
+            dep, f, p = deployed_from(opts)
             st = f.read_stats(x[:4096])
             bpv = 1 if opts["table_quant"] == "int8" else 0.5
             add("infer", "deployed", name, B, eval_ms(dep, x, reps), reads=st["read"], active=st["active"],
-                bytes_per_value=bpv)
-            del dep, f
+                bytes_per_value=bpv, table_bytes=payload_bytes(p))
+            del dep, f, p
             torch.cuda.empty_cache()
+        if not a.no_confidence:
+            for name, kind, cspec, n in CONF_INFER:
+                try:
+                    xc = conf_input(x)
+                    if kind == "fused":
+                        c = make_conf(FusedConfidenceLUT, cspec, n)
+                        npar, tb = table_info(c)
+                        add("infer", "conf", name, B, eval_ms(c, xc, reps), reads=n, params=npar, table_bytes=tb)
+                    else:
+                        # the int8 read returns the raw int32 accumulator; its power-of-two output scale folds into
+                        # the wrapper's decompress weight (export_deployment), so it costs nothing here
+                        f = make_conf(FusedQuantisedConfidenceLUT, cspec, n)
+                        p = f.to_deployment()
+                        c = DeployedQuantisedConfidenceLUT(cspec, p["tensors"], p["meta"], device="cuda")
+                        add("infer", "conf-depl", name, B, eval_ms(c, xc, reps), reads=n, bytes_per_value=1,
+                            table_bytes=payload_bytes(p))
+                        del f, p
+                    del c
+                except Exception as e:
+                    print(f"  {name} failed: {type(e).__name__}: {str(e)[:300]}")
+                torch.cuda.empty_cache()
 
     # ---- the PyTorch reference, last (an embedding_bag backward failure at large B corrupts the CUDA context):
     # B = 4,096; at 16,384 x 512 tables its backward exceeds PyTorch's embedding_bag size limit.
@@ -333,6 +474,8 @@ def main(argv=None):
         w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
         w.writeheader()
         w.writerows(rows)
+    if not a.no_confidence:
+        side_by_side(rows)
     print(f"wrote {a.out}.json and {a.out}.csv")
 
 
